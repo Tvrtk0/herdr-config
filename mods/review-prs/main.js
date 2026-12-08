@@ -4,7 +4,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 const alpha = (c, a) => (c.length === 9 ? c.slice(0, 7) : c) + a;
-import { exec, theme, layout, run, spaces, agents, shared, setShared, home, panes, focused, nextCommand, readTextFile, appHome } from "herdr";
+import { exec, theme, layout, run, spaces, agents, shared, setShared, home, panes, focused, nextCommand, readTextFile, appHome, window } from "herdr";
 
 // One pane of a tab at a time: zoom the next pane (the agent after the PR, the PR
 // after the agent) and give it the keyboard. With no pane zoomed, the one not
@@ -83,7 +83,7 @@ export default class ReviewPrs extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]"));
     // Icons live where Herdr looks for them; a new file in the linked mod is not seen until restart.
     for (const n of ["home", "refresh"]) exec("cp", ["-n", `${appHome()}/mods/review-prs/${n}.svg`, `${appHome()}/icons/review-prs-${n}.svg`]).catch(() => {});
-    cx.timer.every(EVERY, (cx) => this.refresh(cx));
+    cx.timer.every(EVERY, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
     cx.spawn(async (cx) => {
       const local = await LOCAL;
       const repos = local.reviewRepos ?? [];

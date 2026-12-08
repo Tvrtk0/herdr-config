@@ -35,6 +35,7 @@
     "cmd-/": "mod.open:keys-help",
     "cmd-shift-/": "mod.open:keys-help",
     "cmd-b": "layout.toggle:sidebar",
+    "cmd-shift-b": "my-agents.focus",
     "cmd-=": "app.zoom_in",
     "cmd-+": "app.zoom_in",
     "cmd--": "app.zoom_out",

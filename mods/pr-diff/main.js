@@ -3,7 +3,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, TextView, VirtualListScrollHandle, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, hc, home, props, theme, settings, shared, setShared, focused, panes, spaces, agents, run, nextCommand, openOverlay, closeOverlay, readTextFile, appHome } from "herdr";
+import { exec, hc, home, props, theme, settings, shared, setShared, focused, panes, spaces, agents, run, nextCommand, openOverlay, closeOverlay, readTextFile, appHome, window } from "herdr";
 
 // The Claude session in a terminal, from the file the session-bridge mod keeps on the Claude
 // Code side (~/.claude/state/session/<terminal>.json). Null when there is none (an older
@@ -763,7 +763,20 @@ export default class PrDiff extends View {
     ME.then((me) => { this.me = me; this.publishMine(); cx.notify(); });
     // While a review runs or its comments are shown, GitHub's side is looked at again now and
     // then, so a posted comment or review shows as such.
-    cx.timer.every(30000, (cx) => { if (this.inView() && !this.changes && (this.reviewAgent() || this.tab === "agent")) this.refreshMeta(cx); });
+    // GitHub's side again: while a review runs, and while checks are still running (else a
+    // PR opened mid-run says "Checks running" long after they failed or passed).
+    // Reviews, comments, threads and checks from GitHub again: every 30 s while a review runs or
+    // checks are running, else every minute; and at once when the PR comes back into view
+    // after a minute away. Only the PR in front asks.
+    cx.timer.every(5000, (cx) => {
+      const seen = this.inView() && !this.changes;
+      const back = seen && !this.wasSeen;
+      this.wasSeen = seen;
+      if (!seen) return;
+      const busy = this.reviewAgent() || this.tab === "agent" || ciOf(this.checks ?? []) === "pending";
+      const age = Date.now() - (this.metaAt ?? 0);
+      if (age > (busy ? 30000 : 60000) || (back && age > 15000)) { this.metaAt = Date.now(); this.refreshMeta(cx); }
+    });
     // While an agent is on this PR its drafts can change; a cheap re-read when its file did.
     cx.timer.every(4000, (cx) => { if (this.inView() && (this.reviewAgent() || this.tab === "agent")) this.loadDrafts(cx); });
   }
@@ -771,6 +784,8 @@ export default class PrDiff extends View {
   // In view: an overlay, or a pane in the tab in front. Herdr keeps hidden copies running, so
   // their timers ask this before doing any work.
   inView() {
+    // Nothing is seen while the window is hidden or minimised.
+    if (window()?.visible === false) return false;
     if (props()?.overlay) return true;
     const me = panes().find((p) => p.pane === props()?.pane);
     return !me || me.tab === focused()?.tab;

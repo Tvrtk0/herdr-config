@@ -7,7 +7,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, Input, InputState } from "gpui-base";
-import { panes, props, run, theme, home, hc, readTextFile, exec, terminals, focused } from "herdr";
+import { panes, props, run, theme, home, hc, readTextFile, exec, terminals, focused, window } from "herdr";
 
 // The Claude session in a terminal, from the file the session-bridge mod keeps on the Claude
 // Code side (~/.claude/state/session/<terminal>.json). Null when there is none (an older
@@ -79,6 +79,7 @@ export default class Pane extends View {
       if (!p || p.app !== "claude-code") return;
       // A header in a tab behind: its facts are read again when it comes to the front.
       if (this.me() && this.me().tab !== focused()?.tab) return;
+      if (window()?.visible === false) return;
       const now = Date.now();
       const changed = p.status !== this.lastStatus;
       const due = now - (this.readAt ?? 0) > (p.status === "working" ? 4000 : 20000);

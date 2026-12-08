@@ -6,7 +6,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, hc, home, appHome, props, theme, agents, terminals, panes, focused, run, closeOverlay, openOverlay, readTextFile, setShared, nextCommand } from "herdr";
+import { exec, hc, home, appHome, props, theme, agents, terminals, panes, focused, run, closeOverlay, openOverlay, readTextFile, setShared, nextCommand, window } from "herdr";
 
 // The Home space's three dashboards (my-agents keeps them as its tabs): [ and ] step through
 // them, ? shows every key.
@@ -60,12 +60,12 @@ export default class Overview extends View {
       this.wasVisible = seen;
       if (seen) cx.notify();
     });
-    // The board breathes and bounces: a quicker redraw while a session works or needs you.
-    cx.timer.every(120, (cx) => { if (this.visible() && agents().some((a) => a.app === "claude-code" && (a.status === "working" || a.status === "blocked"))) cx.notify(); });
+    // The bubbles breathe and bounce natively (loop), not by redrawing the whole window.
   }
 
   // Shown now: as an overlay, or its tab is the one in front.
   visible() {
+    if (window()?.visible === false) return false;
     if (props()?.overlay) return true;
     const me = panes().find((p) => p.pane === props()?.pane);
     return !me || me.tab === focused()?.tab;
@@ -326,8 +326,7 @@ export default class Overview extends View {
       const color = st === "blocked" ? t.blocked : st === "working" ? t.working : st === "done" ? t.ansi2 : t.dim;
       const quiet = st !== "blocked" && st !== "working" && st !== "done";
       const base = small ? 44 : quiet ? 60 : 78;
-      const size = st === "working" ? base + Math.round(3 * Math.sin(tnow * 1.6 + k)) : base;
-      const lift = st === "blocked" ? Math.round(Math.abs(Math.sin(tnow * 4 + k)) * 9) : 0;
+      const size = base, lift = 0;
       const ctxHot = (x.ctx ?? 0) >= 80;
       const steps = x.steps ?? 0, doneN = x.done ?? 0;
       const since = st === "working" ? now - (stamp(x.askedAt) || now) : now - lastAt(a);
@@ -340,7 +339,12 @@ export default class Overview extends View {
         .on_click(() => open(a))
         .child(div().w(box).h(box).relative()
           // The bubble
+          // Working breathes (it grows and shrinks round its middle), needing you bounces.
           .child(div().absolute().top(half - size / 2 - lift).left(half - size / 2).size(size).rounded(size / 2).overflow_hidden()
+            .when(st === "working", (e) => e
+              .loop("width", { from: size - 3, to: size + 3, period: 3900 }).loop("height", { from: size - 3, to: size + 3, period: 3900 })
+              .loop("left", { from: half - size / 2 + 1.5, to: half - size / 2 - 1.5, period: 3900 }).loop("top", { from: half - size / 2 + 1.5, to: half - size / 2 - 1.5, period: 3900 }))
+            .when(st === "blocked", (e) => e.loop("top", { from: half - size / 2, to: half - size / 2 - 9, period: 780, easing: "ease-out" }))
             .border_2().border_color(ctxHot ? t.ansi1 : on ? color : alpha(color, quiet ? "4d" : "a6"))
             .bg(alpha(color, st === "blocked" ? "30" : st === "working" ? "1c" : st === "done" ? "1a" : "0a"))
             .child(div().absolute().top(0).left(0).size_full().flex().items_center().justify_center()

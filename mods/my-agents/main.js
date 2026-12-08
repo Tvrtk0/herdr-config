@@ -2,8 +2,8 @@
 // A viewed done agent stays in Done until left.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, home, readTextFile, exec, appHome } from "herdr";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, home, readTextFile, exec, appHome, hc } from "herdr";
 // A space's colour (shared "space.colors", the same in every mod that draws space letters).
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 const PALETTE = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
@@ -250,15 +250,19 @@ export default class Agents extends View {
         if (c === "steps") toggleSteps();
         if (c === "movetab") moveTab(cx);
         if (c === "home") goHome(null, cx);
+        // cmd-shift-b: the keyboard to this list, and back to where it was.
+        if (c === "focus") this.toggleFocus(cx);
         if (c.startsWith("home:")) goHome(c.slice(5), cx);
         // "my-agents.movetab:<tab id>:<space id>": the same move without the menu.
         if (c.startsWith("movetab:")) { const [, id, space] = c.split(":"); setShared("tab.move", { id, space, at: Date.now() }); moveTab(cx); }
         cx.notify();
       }
     });
-    cx.timer.every(1500, () => autoSteps());
+    // autoSteps and the tab bar follow Herdr's live data: they run after a draw (see render),
+    // which Herdr does whenever spaces, panes, agents or focus change. No timer for them.
     this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]"));
     // The critter's frames, where Herdr looks for icons (a new file in the linked mod is not seen until restart).
+    for (const n of ["home-agents", "home-tasks", "home-stats", "home-news"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/${n}.svg`, `${appHome()}/icons/my-agents-${n}.svg`]).catch(() => {});
     for (const n of ["work-a", "cheer", "wave", "arm-up", "arm-out", "nap"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/crab-${n}.svg`, `${appHome()}/icons/my-agents-crab-${n}.svg`]).catch(() => {});
     this.pressed = null;
     this.over = null;
@@ -267,10 +271,27 @@ export default class Agents extends View {
     this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]");
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
-    cx.timer.every(30000, (cx) => cx.notify());
+    // The ages tick, while the window is seen.
+    cx.timer.every(30000, (cx) => { if (window()?.visible !== false) cx.notify(); });
     // How many drafts each review agent has written (review-drafts keeps them as JSON).
     this.drafts = {};
-    cx.timer.every(5000, (cx) => this.loadDrafts(cx));
+    // Drafts are files the agents write: read when a review agent changes state (see render),
+    // and every 15 s while the window is seen as a fallback.
+    cx.timer.every(15000, (cx) => { if (window()?.visible !== false) this.loadDrafts(cx); });
+    // One name per session: tab, header, sidebar and Claude's own (see syncNames).
+    this.autoNames = JSON.parse(localStorage.getItem("autoNames") ?? "{}");
+    this.seenTabs = {};
+    this.askedNames = {};
+    // Names: on any change of tabs, agents or names (see render), and every 6 s for Claude's own
+    // name (a file), while the window is seen.
+    cx.timer.every(6000, (cx) => { if (window()?.visible !== false) this.syncNames(cx); });
+    // Renaming from the sidebar: a double-click on a row.
+    this.renaming = null;
+    this.nameInput = InputState.new({ placeholder: "Session name" });
+    this.nameInput.on("submit", (_e, cx) => this.saveName(cx));
+    this.nameInput.on("blur", (_e, cx) => { this.renaming = null; if (this.renameByKeys) { this.renameByKeys = false; this.handle.focus(); } cx.notify(); });
+    this.handle = cx.focus_handle();
+    this.cur = 0;
   }
 
   loadDrafts(cx) {
@@ -316,6 +337,208 @@ export default class Agents extends View {
         : look ? look[0] : "To review");
   }
 
+  // One name for a Claude session, the same on its tab, its header, this list and in Claude:
+  // the one you gave (renaming the tab, the header or the row here), else Claude's own (it
+  // names a session after its first prompt). Yours goes to Claude too (/rename, through the
+  // session-bridge mod). Only a tab that is the session's own (its terminal, the reader and
+  // the steps pane beside it), not a review tab with its PR.
+  syncNames(cx) {
+    if (this.syncing) return;
+    this.syncing = true;
+    cx.spawn(async () => {
+      try {
+        const tabs = spaces().flatMap((sp) => sp.tabs);
+        const ps = panes(), terms = terminals();
+        // Claude that Herdr no longer recognises: after an update in place its process is named
+        // after the version (2.1.322), so it reports no app. Its command line still says claude.
+        this.quietClaude ??= new Set();
+        this.argvAt ??= {};
+        for (const p of ps) {
+          if (!p.terminal || p.app || p.mod) continue;
+          if (Date.now() - (this.argvAt[p.terminal] ?? 0) < 30000) continue;
+          this.argvAt[p.terminal] = Date.now();
+          const got = await hc(["get", p.terminal, "--json"]).catch(() => null);
+          const fg = got?.code === 0 ? JSON.parse(got.stdout)?.foreground : null;
+          const isClaude = /(^|\/)claude$/.test(fg?.argv?.[0] ?? "");
+          if (isClaude !== this.quietClaude.has(p.terminal)) { isClaude ? this.quietClaude.add(p.terminal) : this.quietClaude.delete(p.terminal); cx.notify(); }
+        }
+        let dirty = false;
+        for (const a of agents()) {
+          if (a.app !== "claude-code" || !a.tab || a.address.includes("/")) continue;
+          const tab = tabs.find((x) => x.id === a.tab);
+          const here = ps.filter((p) => p.tab === a.tab);
+          if (!tab || here.some((p) => p.mod && p.mod !== "claude-reader" && p.mod !== "claude-steps")) continue;
+          if (here.filter((p) => p.app === "claude-code").length !== 1) continue;
+          const label = terms.find((x) => x.address === a.address)?.labels?.["my.name"] || "";
+          let bridge = null;
+          try { bridge = JSON.parse((await readTextFile(`${home()}/.claude/state/session/${a.address}.json`)) ?? "null"); } catch {}
+          // Claude's name counts when it chose one (or you gave it with /rename): "derived" is
+          // only the folder and a number (torneo-36). Else the title Claude gives the terminal
+          // for the work at hand, which the list showed already.
+          const own = bridge?.sessionId ? { name: bridge.name, source: bridge.nameSource } : await this.claudeNameOf(a.address);
+          const claude = own?.name && own.source !== "derived" ? own.name : "";
+          const live = clean(here.find((p) => p.terminal === a.address)?.title);
+          const titled = live && live !== a.program?.name && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") ? live : "";
+          const auto = this.autoNames[tab.id];
+          const seen = this.seenTabs[tab.id];
+          let user = label;
+          // You renamed the tab (it changed, and not to a name this set): that is the name now.
+          const tabRenamed = seen !== undefined && tab.name !== seen && tab.name !== auto;
+          const tabOwn = tab.named && tab.name && tab.name !== auto && tab.name !== "Claude Code";
+          if ((tabRenamed || (!label && seen === undefined && tabOwn)) && tab.name !== label) {
+            user = tab.name;
+            exec("hc", ["label", a.address, `my.name=${user}`]).catch(() => {});
+          }
+          const want = user || claude || titled;
+          if (want && tab.name !== want) {
+            run("tab.rename", { id: tab.id, name: want });
+            this.autoNames[tab.id] = want;
+            dirty = true;
+          }
+          this.seenTabs[tab.id] = want || tab.name;
+          // Yours to Claude, once per name.
+          if (user && own?.name && own.name !== user && this.askedNames[a.address] !== user) {
+            this.askedNames[a.address] = user;
+            exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1"', "sh",
+              `${appHome()}/data/name/${a.address}.json`, JSON.stringify({ name: user, at: Date.now() })]).catch(() => {});
+          }
+        }
+        if (dirty) localStorage.setItem("autoNames", JSON.stringify(this.autoNames));
+      } finally { this.syncing = false; }
+    });
+  }
+
+  // A session without the bridge yet (started before it): Claude's name from its session
+  // file, found through the terminal's process. Looked up at most every 30 seconds.
+  async claudeNameOf(t) {
+    const c = (this.nameCache ??= {})[t];
+    if (c && Date.now() - c.at < 30000) return c.name;
+    let name = null, source = null;
+    try {
+      const got = await hc(["get", t, "--json"]);
+      let pid = got.code === 0 ? JSON.parse(got.stdout)?.foreground?.pid : null;
+      for (let i = 0; i < 6 && pid; i++) {
+        const s = JSON.parse((await readTextFile(`${home()}/.claude/sessions/${pid}.json`)) ?? "null");
+        if (s?.sessionId) { name = s.name ?? null; source = s.nameSource ?? null; break; }
+        const up = await exec("ps", ["-o", "ppid=", "-p", String(pid)]);
+        pid = Number(up.stdout.trim()) || null;
+        if (pid <= 1) break;
+      }
+    } catch {}
+    this.nameCache[t] = { name: { name, source }, at: Date.now() };
+    return { name, source };
+  }
+
+  // In a space whose every tab is one Claude session (its terminal, maybe its reader and steps
+  // pane), this list already shows each tab: the tab bar hides. It shows for Home's
+  // dashboards, review tabs with their PR, plain terminals, and whenever the sidebar is hidden.
+  tabBarWanted() {
+    const lay = layout();
+    if (find(lay, "sidebar")?.hidden) return true;
+    const space = spaces().find((s) => s.active);
+    if (!space) return true;
+    const ps = panes();
+    return !space.tabs.every((tb) => {
+      const here = ps.filter((p) => p.tab === tb.id);
+      return here.length > 0 && here.filter((p) => p.app === "claude-code").length === 1
+        && here.every((p) => p.app === "claude-code" || p.mod === "claude-reader" || p.mod === "claude-steps");
+    });
+  }
+
+  syncTabBar() {
+    const bar = find(layout(), "tabs");
+    if (!bar) return;
+    const want = this.tabBarWanted();
+    if (want === !bar.hidden) return;
+    run(want ? "layout.show" : "layout.hide", { id: "tabs" });
+  }
+
+  startRename(a, current, cx) {
+    this.renaming = a.address;
+    this.nameInput.set_value(current ?? "");
+    // After the click has done its own focusing (it would take the field's focus away).
+    cx.timer.after(40, (cx) => { if (this.renaming === a.address) { this.nameInput.focus(); cx.notify(); } });
+    cx.notify();
+  }
+
+  toggleFocus(cx) {
+    if (this.handle.is_focused?.()) { this.giveBack(); return; }
+    this.prevPane = focused()?.pane ?? null;
+    this.jumpToFocused = true;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  giveBack() {
+    if (this.prevPane) run("pane.focus", { pane: this.prevPane });
+  }
+
+  // The list by keyboard: j/k move, enter opens, space/h/l fold, r renames, p pins, n new
+  // tab, m the space's menu, J/K move a space, c closes an approved review, esc goes back.
+  onKey(e, cx) {
+    if (this.renaming) return;
+    const m = e.modifiers ?? {};
+    if (m.platform || m.control || m.alt) return;
+    const key = e.key === "enter" ? "enter" : e.key === "escape" ? "escape" : e.key === "space" ? "space" : e.key_char ?? e.key;
+    const nav = this.nav ?? [];
+    const it = nav[Math.min(this.cur, nav.length - 1)];
+    const sp = spaces();
+    const fold = (id) => { this.folded.has(id) ? this.folded.delete(id) : this.folded.add(id); this.saveFolded(); };
+    const headOf = (it) => nav.findIndex((x) => x.kind === "group" && x.g.id === it.g.id);
+    const act = {
+      j: () => { this.cur = Math.min(nav.length - 1, this.cur + 1); },
+      k: () => { this.cur = Math.max(0, this.cur - 1); },
+      G: () => { this.cur = Math.max(0, nav.length - 1); },
+      g: () => { if (Date.now() - (this.lastG ?? 0) < 1000) { this.cur = 0; this.lastG = 0; } else this.lastG = Date.now(); },
+      enter: () => {
+        if (!it) return;
+        if (it.kind === "agent") showPane(prPaneOf(it.a)?.pane ?? it.a.pane);
+        else if (it.g.space) run("space.select", { id: it.g.space.id });
+      },
+      space: () => { if (!it) return; if (it.kind === "group") fold(it.g.id); else if (it.subs) fold(it.a.address); },
+      h: () => { if (!it) return; if (it.kind === "group") { if (!this.folded.has(it.g.id)) fold(it.g.id); } else this.cur = Math.max(0, headOf(it)); },
+      l: () => { if (!it) return; if (it.kind === "group" && this.folded.has(it.g.id)) fold(it.g.id); else act.enter(); },
+      r: () => {
+        if (!it) return;
+        if (it.kind === "agent" && !prPaneOf(it.a)) { this.renameByKeys = true; this.startRename(it.a, it.name, cx); }
+        else if (it.kind === "group" && it.g.space) run("space.rename", { id: it.g.space.id });
+      },
+      p: () => { if (it?.kind === "agent") run("terminal.pin", { terminal: it.a.address, pinned: !it.a.pinned }); },
+      n: () => {
+        const w = it?.g?.space;
+        if (!w) return;
+        run("space.select", { id: w.id });
+        cx.timer.after(120, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }));
+      },
+      m: () => { if (it?.kind === "group" && it.g.space) openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: it.g.space.id } } }); },
+      J: () => { const w = it?.kind === "group" && it.g.space; const i = w ? sp.findIndex((x) => x.id === w.id) : -1; if (i >= 0 && i < sp.length - 1) run("space.move", { id: w.id, index: i + 2 }); },
+      K: () => { const w = it?.kind === "group" && it.g.space; const i = w ? sp.findIndex((x) => x.id === w.id) : -1; if (i > 0) run("space.move", { id: w.id, index: i }); },
+      c: () => {
+        if (it?.kind !== "agent" || !it.approved) return;
+        const armed = this.closeArm?.address === it.a.address && Date.now() - this.closeArm.at < 3000;
+        if (armed) { this.closeArm = null; this.closeReview(it.a, cx); }
+        else { this.closeArm = { address: it.a.address, at: Date.now() }; cx.timer.after(3100, (cx) => cx.notify()); }
+      },
+      escape: () => this.giveBack(),
+      q: () => this.giveBack(),
+      "?": () => openOverlay({ mod: "keys-help", kind: "dialog", width: 760, height: 0.86, props: { context: "sidebar" } }),
+    }[key];
+    if (!act) return;
+    cx.stop_propagation();
+    act();
+    cx.notify();
+  }
+
+  // Enter keeps it (empty goes back to Claude's own name); the sync takes it everywhere.
+  saveName(cx) {
+    const t = this.renaming;
+    const name = this.nameInput.value().trim();
+    this.renaming = null;
+    if (t) exec("hc", ["label", t, `my.name=${name}`]).catch(() => {});
+    if (t && !name) { delete this.askedNames[t]; }
+    cx.notify();
+  }
+
   // A review is over: its Claude ends and its tab (the agent and the PR) goes.
   closeReview(a, cx) {
     run("terminal.kill", { terminal: a.address });
@@ -359,8 +582,9 @@ export default class Agents extends View {
     else localStorage.removeItem("pins");
   }
 
+  // When the agent's state last changed: Herdr's own (since), else what this list noted.
   since(a) {
-    return this.changed[a.address]?.at ?? 0;
+    return a.since ?? this.changed[a.address]?.at ?? 0;
   }
 
   // Looking at a done agent makes it idle; it stays with Done until you leave
@@ -478,12 +702,44 @@ export default class Agents extends View {
     return box().text_color(t.dim).child(layer("nap").opacity(0.75));
   }
 
+  // After a draw: what follows the live data (the steps pane, the tab bar, names, drafts),
+  // each only when what it depends on changed. Commands cannot run inside a draw.
+  afterDraw(cx) {
+    if (this.afterQueued) return;
+    this.afterQueued = true;
+    cx.timer.after(0, (cx) => {
+      this.afterQueued = false;
+      autoSteps();
+      this.syncTabBar();
+      const ags = agents();
+      const names = `${spaces().flatMap((sp) => sp.tabs.map((tb) => `${tb.id}:${tb.name}`)).join("|")}#${ags.map((a) => a.address).join(",")}#${terminals().map((x) => x.labels?.["my.name"] ?? "").join(",")}`;
+      if (names !== this.namesSig) { this.namesSig = names; this.syncNames(cx); }
+      const reviews = ags.filter((a) => prPaneOf(a)).map((a) => `${a.address}:${a.status}`).join(",");
+      if (reviews !== this.reviewSig) { this.reviewSig = reviews; this.loadDrafts(cx); }
+    });
+  }
+
   render(cx) {
+    if (!props()?.sortMenu) this.afterDraw(cx);
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
     const sort = SORTS[1];
     let list = agents();
+    // A Claude terminal that reports no state (its status line went quiet, an update mid-run)
+    // is not among agents(): it still belongs here, as idle, rather than vanish.
+    {
+      const have = new Set(list.map((x) => x.address));
+      const sps = spaces();
+      for (const p of panes()) {
+        if (!p.terminal || have.has(p.terminal) || !(p.app === "claude-code" || this.quietClaude?.has(p.terminal))) continue;
+        const sp = sps.find((s) => s.tabs.some((tb) => tb.id === p.tab));
+        const tb = sp?.tabs.find((x) => x.id === p.tab);
+        if (!sp || !tb) continue;
+        list = [...list, { address: p.terminal, pane: p.pane, space: sp.id, space_name: sp.name, tab: tb.id, tab_index: tb.index ?? 0,
+          tab_name: tb.name, status: "idle", app: p.app, program: p.program, title: p.title, seq: 0, pinned: false, focused: p.focused, quiet: true }];
+      }
+    }
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     this.migratePins(all);
@@ -629,7 +885,8 @@ export default class Agents extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => showPane(prPaneOf(a)?.pane ?? a.pane))
+        .on_click((e) => { if ((e?.click_count ?? 1) < 2) showPane(prPaneOf(a)?.pane ?? a.pane); })
+        .on_mouse_down("left", (e, cx) => { if (e.click_count === 2 && !prPaneOf(a)) { cx.stop_propagation(); this.startRename(a, custom.get(a.address) ?? name, cx); } })
         // The state where the icon was (every row had the same one); the program on hover.
         .child(div().id(`agent-fold-${a.address}`).w(22).h(18).flex_none().flex().items_center().justify_center()
           .tooltip(a.program?.name ?? "")
@@ -639,7 +896,8 @@ export default class Agents extends View {
             cx.notify();
           })).child(this.crab(t, a)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+          .when(this.renaming === a.address, (el) => el.child(div().flex_1().min_w(0).child(Input.new(this.nameInput).h(22).px(6).rounded(5).border_1().border_color(t.input).bg(t.background).text_size(12.5))))
+          .when(this.renaming !== a.address, (el) => el.child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name)))
           .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
@@ -654,7 +912,8 @@ export default class Agents extends View {
     const sp = spaces();
     keepColors(sp);
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
-    for (const w of sp) groups.push({ id: `sp-${w.id}`, space: w, label: w.name, status: null, members: rest.filter((a) => a.space === w.id) });
+    // Home is the dashboards' space: they have their own row of icons above (homeRow).
+    for (const w of sp) { if (w.name.toLowerCase() === "home") continue; groups.push({ id: `sp-${w.id}`, space: w, label: w.name, status: null, members: rest.filter((a) => a.space === w.id) }); }
     const stray = rest.filter((a) => !sp.some((w) => w.id === a.space));
     if (stray.length) groups.push({ id: "sp-other", label: "Other", status: null, members: stray });
     setAgentOrder(groups.flatMap((g) => g.members).map((a) => a.address));
@@ -715,6 +974,16 @@ export default class Agents extends View {
         .when(!open && g.members.length > 0, (el) => el
           .when(Boolean(top) && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
           .child(div().text_size(11).text_color(t.dim).child(String(g.members.length))))
+        // A new tab in this space (the tab bar is often hidden now).
+        .when(this.hoverHead === g.id, (el) => el.child(div().id(`new-${g.id}`).flex_none().p(3).rounded(4).text_color(t.dim)
+          .hover((s) => s.bg(t.raised).text_color(t.foreground))
+          .tooltip(`New tab in ${w.name}`)
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            run("space.select", { id: w.id });
+            cx.timer.after(120, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }));
+          })
+          .child(svg("mods/workspace-chrome/plus.svg").size(11))))
         .when(g.members.length > 0, (el) => el.child(div().id(`fold-${g.id}`).flex_none().p(3).rounded(4).text_color(this.hoverHead === g.id ? t.foreground : t.dim)
           .hover((s) => s.bg(t.raised).text_color(t.foreground))
           // On mouse down, so the header under it neither selects nor starts a drag.
@@ -767,17 +1036,71 @@ export default class Agents extends View {
           .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
           .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
     };
+    // What the keyboard moves over: headers and agent rows, in order; the cursor is drawn as a
+    // ring over its row while this list has the keyboard.
+    const keysHere = this.handle.is_focused?.() ?? false;
+    const nav = [];
+    if (this.jumpToFocused) {
+      this.jumpToFocused = false;
+      this.cur = -1;
+    }
+    const mark = (el, item) => {
+      const idx = nav.push(item) - 1;
+      if (this.cur === -1 && item.kind === "agent" && item.a.focused) this.cur = idx;
+      if (!keysHere || idx !== this.cur) return el;
+      return div().relative().child(el).child(div().absolute().left(0).right(0).top(item.kind === "group" ? 6 : 0).bottom(0).rounded(8).border_1().border_color(t.accent ?? t.foreground));
+    };
     const rows = collapsed
       ? groups.flatMap((g) => [...(g.space ? [spaceLetter(g.space)] : []), ...g.members.flatMap(withKids)])
-      : groups.flatMap((g) => [g.space ? spaceHeader(g) : header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+      : groups.flatMap((g) => [
+          mark(g.space ? spaceHeader(g) : header(g), { kind: "group", g }),
+          ...(this.folded.has(g.id) ? [] : g.members.flatMap((a, i) => {
+            const [first, ...subs] = withKids(a, i);
+            const name = custom.get(a.address) ?? label(a);
+            return [mark(first, { kind: "agent", a, g, name, subs: subs.length > 0 || this.tree(all, a.address).length > 0, approved: Boolean(prPaneOf(a)) && Object.entries(shared("review.mine") ?? {}).some(([k, v]) => v?.state === "APPROVED" && k.endsWith(`#${((a.tab_name ?? "").match(/#(\d+)/) ?? [])[1]}`)) }), ...subs];
+          })),
+        ]);
+    if (this.cur === -1) this.cur = 0;
+    this.nav = nav;
+    this.cur = Math.max(0, Math.min(this.cur, nav.length - 1));
+
+    // The dashboards, one icon each, above the spaces: the one shown is marked, Review and
+    // Tasks say how many wait. A click goes there (the Home space stays behind the scenes).
+    const ICON = { agents: "icons/my-agents-home-agents.svg", review: "mods/workspace-chrome/git-compare.svg", tasks: "icons/my-agents-home-tasks.svg",
+      worktrees: "mods/workspace-chrome/git-branch.svg", stats: "icons/my-agents-home-stats.svg", news: "icons/my-agents-home-news.svg" };
+    const hs = homeSpace();
+    const reviewN = (shared("review.feed")?.prs ?? []).length;
+    const tasksC = shared("tasks.count");
+    const homeRow = (vertical) => (vertical ? v_flex() : h_flex()).flex_none().gap(2).items_center()
+      .when(!vertical, (el) => el.px(10).pt(10).pb(4))
+      .when(vertical, (el) => el.pt(8).pb(4))
+      .children(HOME.map(([id, name, mod]) => {
+        const on = Boolean(hs?.active) && Boolean(homeTabOf(hs, mod)?.active);
+        const n = id === "review" ? reviewN : id === "tasks" ? (tasksC?.inProgress || 0) : 0;
+        return div().id(`hm-${id}`).relative().size(30).flex_none().flex().items_center().justify_center().rounded(7).cursor_pointer()
+          .when(on, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .tooltip(id === "review" ? `${name} · ${reviewN} waiting` : id === "tasks" && tasksC ? `${name} · ${tasksC.inProgress} in progress, ${tasksC.total} in all` : name)
+          .on_click((_e, cx) => goHome(id, cx))
+          .child(svg(ICON[id] ?? "mods/workspace-chrome/square.svg").size(16).text_color(on ? t.foreground : t.muted))
+          // Review: a filled badge (it waits on you). Tasks: a quiet number in the corner.
+          .when(n > 0 && id === "review", (el) => el.child(div().absolute().top(1).right(0).min_w(14).h(14).px(3).rounded(7).bg(t.accent ?? t.ansi4)
+            .flex().items_center().justify_center().text_size(9).font_bold().text_color("#ffffff").child(String(n))))
+          .when(n > 0 && id !== "review", (el) => el.child(div().absolute().top(1).right(0).min_w(13).h(13).px(3).rounded(7).bg(alpha(t.working, "33"))
+            .flex().items_center().justify_center().text_size(9).font_semibold().text_color(t.working).child(String(n))));
+      }));
 
     return v_flex()
+      .id("ag-root")
       .size_full()
       .min_h(0)
       .bg(t.chrome)
       .border_t(1)
       .border_color(t.border)
       .text_size(13)
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => this.onKey(e, cx))
+      .child(homeRow(collapsed))
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pt(4).pb(8).overflow_y_scrollbar().mode("always")
         // A drag let go outside a header ends there.
         .on_mouse_up("left", (_e, cx) => { if (this.pressed !== null) { this.pressed = null; this.over = null; cx.notify(); } })

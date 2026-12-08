@@ -9,7 +9,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, Editor, EditorState } from "gpui-base";
-import { exec, hc, home, appHome, props, theme, panes, readTextFile, nextCommand, settings, run, shared, setShared, focused, agents, closeOverlay, openOverlay, layout } from "herdr";
+import { exec, hc, home, appHome, props, theme, panes, readTextFile, nextCommand, settings, run, shared, setShared, focused, agents, closeOverlay, openOverlay, layout, window } from "herdr";
 
 // Text faces reading mode can wear, all shipped with macOS: Herdr's own, two modern serifs
 // made for screens, two classic book serifs and a humanist sans.
@@ -547,6 +547,8 @@ export default class ClaudeReader extends View {
   // In view: an overlay, or a pane in the tab in front. Herdr keeps hidden copies running, so
   // their timers ask this before doing any work.
   inView() {
+    // Nothing is seen while the window is hidden or minimised.
+    if (window()?.visible === false) return false;
     if (props()?.overlay) return true;
     const me = panes().find((p) => p.pane === props()?.pane);
     return !me || me.tab === focused()?.tab;
@@ -1088,8 +1090,12 @@ export default class ClaudeReader extends View {
     const dur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`; };
     const took = asked ? dur((working ? Date.now() : (this.spokeAt ?? Date.now())) - asked) : "";
     const label = (text) => div().text_size(11).font_semibold().text_color(t.dim).child(text);
-    const stateColor = working ? t.working : status === "blocked" ? t.blocked : t.ansi2;
-    const stateText = working ? "Working" : status === "blocked" ? "Needs you" : "Done";
+    // The turn ended but its plan did not (steps still open, no wrap-up): Claude is waiting on
+    // something running on (a CI watch, a shell) and goes on when it reports. Not "Done".
+    const waiting = !working && status !== "blocked" && steps.length > 0 && doneN < steps.length
+      && steps.some((x) => x.status === "active" || x.status === "pending") && !this.plan?.wrap;
+    const stateColor = working ? t.working : status === "blocked" ? t.blocked : waiting ? t.muted : t.ansi2;
+    const stateText = working ? "Working" : status === "blocked" ? "Needs you" : waiting ? "Waiting · plan not finished" : "Done";
     // What the card says under the state: the active step, else Claude's own last words.
     let said = null;
     for (const x of [...this.entries].reverse()) { if (x.k === "you") break; if (x.k === "text") { said = x.text; break; } }

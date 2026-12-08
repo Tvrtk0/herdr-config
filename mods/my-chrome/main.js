@@ -55,7 +55,7 @@ export default class MyChrome extends View {
     exec("cp", ["-n", `${appHome()}/mods/my-chrome/bell.svg`, `${appHome()}/icons/my-chrome-bell.svg`]).catch(() => {});
     // Agent changes, looked at every two seconds; the first look only learns where they are.
     this.last = null;
-    cx.timer.every(2000, (cx) => this.watch(cx));
+    // The bell is gone from the bar: nothing records the history any more.
     this.watch(cx);
   }
 
@@ -144,7 +144,6 @@ export default class MyChrome extends View {
       .child(this.button("space-new", "plus", "New space", () => run("space.new")))
       .child(this.button("machine", "server", "Add machine", () => run("mod.open", { name: "machine-add" })))
       .child(this.button("search", "search", "Search (⌘P)", () => run("mod.open", { name: "my-picker" })))
-      .child(bell)
       .child(this.button("settings", "settings", updates().app.ready ? "Settings · update ready" : "Settings", () => run("app.settings"), Boolean(updates().app.ready)));
   }
 }

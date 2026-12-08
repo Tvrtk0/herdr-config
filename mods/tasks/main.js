@@ -7,7 +7,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { exec, theme, run, spaces, shared, setShared, home, focused, panes, nextCommand, readTextFile, appHome, openOverlay } from "herdr";
+import { exec, theme, run, spaces, shared, setShared, home, focused, panes, terminals, nextCommand, readTextFile, appHome, openOverlay, closeOverlay, props, window } from "herdr";
 
 const LOCAL = readTextFile(`${appHome()}/local.json`)
   .then((t) => { try { return JSON.parse(t ?? "{}") ?? {}; } catch { return {}; } })
@@ -46,6 +46,24 @@ const FIELDS = "idReadable,summary,updated,created,project(shortName),customFiel
 export default class Tasks extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    // The state menu (a popup of this mod): only the list and its keys.
+    if (props()?.stateMenu) {
+      cx.timer.after(0, () => this.handle.focus());
+      // Alive while open: the list takes the keyboard back once this stops (Esc, a click
+      // beside it, a pick), since Herdr gives the focus to nobody when a popup closes.
+      globalThis.__tasksMenuAlive = Date.now();
+      cx.timer.every(100, () => { globalThis.__tasksMenuAlive = Date.now(); });
+      cx.spawn(async (cx) => {
+        try {
+          const cfg = (await LOCAL).youtrack;
+          const fields = await yt(cfg, "GET", `/api/issues/${props().stateMenu.id}/customFields?fields=name,$type,projectCustomField(bundle(values(name,archived)))`);
+          const f = (fields ?? []).find((x) => x.name === "State");
+          this.menu = { values: (f?.projectCustomField?.bundle?.values ?? []).filter((v) => !v.archived).map((v) => v.name), type: f?.$type ?? "StateIssueCustomField" };
+        } catch (e) { this.menu = { values: [], error: String(e?.message ?? e) }; }
+        cx.notify();
+      });
+      return;
+    }
     this.scroll = ScrollHandle.new();
     this.issues = JSON.parse(localStorage.getItem("issues") ?? "[]");
     this.links = {};
@@ -66,7 +84,7 @@ export default class Tasks extends View {
       this.repos = local.worktreeRepos ?? [];
       this.refresh(cx);
     });
-    cx.timer.every(EVERY, (cx) => this.refresh(cx));
+    cx.timer.every(EVERY, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
     cx.timer.every(60000, (cx) => cx.notify());
   }
 
@@ -87,6 +105,8 @@ export default class Tasks extends View {
         });
         this.at = Date.now();
         localStorage.setItem("issues", JSON.stringify(this.issues));
+        // For the sidebar's dashboard row: how many are in progress, how many in all.
+        setShared("tasks.count", { inProgress: this.issues.filter((i) => /progress/i.test(i.state)).length, total: this.issues.length, at: Date.now() });
         localStorage.setItem("at", String(this.at));
         await this.loadLinks();
       } catch (e) {
@@ -116,6 +136,29 @@ export default class Tasks extends View {
         if (line.startsWith("branch ") && path) trees.push({ path, branch: line.slice(7).replace(/^refs\/heads\//, "") });
       }
     }));
+    // Claude sessions, with what could name a task: your name for it, its tab, its title, its
+    // folder, and the start of its transcript (a session started from here opens with the ID).
+    const sessions = [];
+    const tabs = spaces().flatMap((sp) => sp.tabs.map((tb) => ({ ...tb, space: sp })));
+    const labels = new Map(terminals().map((x) => [x.address, x.labels?.["my.name"] ?? ""]));
+    this.heads ??= {};
+    for (const p of panes()) {
+      if (p.app !== "claude-code" || !p.terminal) continue;
+      let bridge = null;
+      try { bridge = JSON.parse((await readTextFile(`${home()}/.claude/state/session/${p.terminal}.json`)) ?? "null"); } catch {}
+      const tab = tabs.find((tb) => tb.id === p.tab);
+      let head = "";
+      if (bridge?.transcript) {
+        if (this.heads[bridge.transcript] == null) {
+          const got = await exec("head", ["-c", "65536", bridge.transcript]).catch(() => null);
+          this.heads[bridge.transcript] = got?.code === 0 ? got.stdout : "";
+        }
+        head = this.heads[bridge.transcript];
+      }
+      const name = labels.get(p.terminal) || tab?.name || p.title || p.terminal;
+      sessions.push({ terminal: p.terminal, pane: p.pane, tab: p.tab, space: tab?.space?.id, name, cwd: bridge?.cwd ?? p.cwd ?? "",
+        text: [labels.get(p.terminal), tab?.name, p.title, head].join("\n") });
+    }
     const links = {};
     for (const i of this.issues) {
       const re = new RegExp(`\\b${i.id.replace(/[-]/g, "\\-")}\\b`, "i");
@@ -123,7 +166,9 @@ export default class Tasks extends View {
         .sort((a, b) => (a.state === "OPEN" ? 0 : 1) - (b.state === "OPEN" ? 0 : 1) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
       const branches = new Set([...mine.map((p) => p.headRefName)]);
       const tree = trees.find((w) => branches.has(w.branch) || re.test(w.branch)) ?? null;
-      if (mine.length || tree) links[i.id] = { prs: mine.slice(0, 3), tree };
+      // A session that names the task, or runs in its worktree.
+      const own = sessions.filter((x) => re.test(x.text) || (tree && x.cwd && (x.cwd === tree.path || x.cwd.startsWith(`${tree.path}/`))));
+      if (mine.length || tree || own.length) links[i.id] = { prs: mine.slice(0, 3), tree, sessions: own.slice(0, 2) };
     }
     this.links = links;
   }
@@ -150,40 +195,74 @@ export default class Tasks extends View {
     this.flash(`Started ${i.id} in Claude`);
   }
 
-  // The task's possible states (its project's State bundle), then the picker opens on the row.
-  pickState(i, cx) {
-    if (this.stateFor?.id === i.id) { this.stateFor = null; cx.notify(); return; }
-    this.stateFor = { id: i.id, values: null };
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const fields = await yt(this.cfg, "GET", `/api/issues/${i.id}/customFields?fields=name,$type,projectCustomField(bundle(values(name,archived)))`);
-        const f = (fields ?? []).find((x) => x.name === "State");
-        const values = (f?.projectCustomField?.bundle?.values ?? []).filter((v) => !v.archived).map((v) => v.name);
-        if (this.stateFor?.id === i.id) this.stateFor = { id: i.id, values, type: f?.$type ?? "StateIssueCustomField" };
-      } catch (e) { this.stateFor = null; this.error = String(e?.message ?? e); }
-      cx.notify();
-    });
+  // A small menu of the task's states: under the pointer when clicked, centred from the keys.
+  // It opens at once and reads the states itself.
+  pickState(i, cx, e) {
+    this.waitMenu(cx);
+    // A popup opens at the pointer, which is on the button right now (it opens at once).
+    openOverlay({ mod: "tasks", kind: e ? "popup" : "dialog", width: 240, height: 340,
+      props: { stateMenu: { id: i.id, current: i.state } } });
   }
 
-  setState(i, name, cx) {
-    const type = this.stateFor?.type ?? "StateIssueCustomField";
-    this.stateFor = null;
+  // Until the menu is gone, then the keyboard comes back here.
+  waitMenu(cx) {
+    const opened = Date.now();
+    const tick = (cx) => {
+      const alive = globalThis.__tasksMenuAlive ?? 0;
+      if (Date.now() - opened < 600 || Date.now() - alive < 300) { cx.timer.after(150, tick); return; }
+      this.handle.focus();
+      cx.notify();
+    };
+    cx.timer.after(300, tick);
+  }
+
+  setState(i, name, type, cx) {
     const was = i.state;
     i.state = name;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await yt(this.cfg, "POST", `/api/issues/${i.id}?fields=idReadable`, JSON.stringify({ customFields: [{ name: "State", $type: type, value: { name } }] }));
+        await yt(this.cfg, "POST", `/api/issues/${i.id}?fields=idReadable`, JSON.stringify({ customFields: [{ name: "State", $type: type ?? "StateIssueCustomField", value: { name } }] }));
         this.flash(`${i.id}: ${was} → ${name}`);
       } catch (e) { i.state = was; this.error = `${i.id}: ${String(e?.message ?? e)}`; }
       cx.notify();
     });
   }
 
+  // The popup: the states, the current one marked; a click or its number picks.
+  stateMenu(t) {
+    const m = props().stateMenu;
+    const values = this.menu?.values ?? [];
+    const pick = (name) => { if (name !== m.current) setShared("tasks.setState", { id: m.id, name, type: this.menu?.type, at: Date.now() }); closeOverlay(props().overlay); };
+    return v_flex().id("tk-menu").size_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        const k = e.key_char ?? e.key;
+        if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); return; }
+        if (/^[1-9]$/.test(k) && values[Number(k) - 1]) { pick(values[Number(k) - 1]); cx.stop_propagation(); }
+      })
+      .child(div().flex_none().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child(`${m.id} · state`))
+      .when(!this.menu, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("Loading…")))
+      .when(Boolean(this.menu?.error), (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.blocked).child(this.menu.error)))
+      .child(v_flex().id("tk-menu-list").flex_1().min_h(0).overflow_y_scrollbar()
+        .children(values.map((v, k) => h_flex().id(`tk-sv-${k}`).flex_none().h(30).px(8).gap(9).rounded(7).items_center().cursor_pointer()
+          .text_color(t.foreground).hover((el) => el.bg(t.hover))
+          .on_click(() => pick(v))
+          .child(div().size(7).flex_none().rounded(4).bg(this.stateColor(v, t)))
+          .child(div().flex_1().truncate().child(v))
+          .child(div().text_size(11).text_color(t.dim).child(v === m.current ? "✓" : k < 9 ? String(k + 1) : "")))));
+  }
+
   openPr(p) {
     setShared("review.open", { repository: { nameWithOwner: p.repo }, number: p.number, url: p.url, title: p.title, at: Date.now() });
     run("review-prs.open");
+  }
+
+  // The session's tab, in its space, with its pane in front.
+  openSession(x) {
+    if (x.space) run("space.select", { id: x.space });
+    if (x.tab) run("tab.select", { id: x.tab });
+    run("pane.focus", { pane: x.pane });
   }
 
   openTree(w) { run("space.new", { folder: w.path, name: w.path.split("/").pop() }); }
@@ -200,15 +279,9 @@ export default class Tasks extends View {
     const list = this.flat();
     const i = list[Math.min(this.sel, list.length - 1)];
     const link = i && this.links[i.id];
-    // With the state picker open, its numbers pick.
-    if (this.stateFor?.values && /^[1-9]$/.test(key)) {
-      const v = this.stateFor.values[Number(key) - 1];
-      if (v && i) this.setState(i, v, cx);
-      cx.stop_propagation(); return;
-    }
     const act = {
-      j: () => { this.sel = Math.min(list.length - 1, this.sel + 1); this.stateFor = null; },
-      k: () => { this.sel = Math.max(0, this.sel - 1); this.stateFor = null; },
+      j: () => { this.sel = Math.min(list.length - 1, this.sel + 1); },
+      k: () => { this.sel = Math.max(0, this.sel - 1); },
       G: () => { this.sel = Math.max(0, list.length - 1); },
       g: () => { if (Date.now() - (this.lastG ?? 0) < 1000) { this.sel = 0; this.lastG = 0; } else this.lastG = Date.now(); },
       enter: () => i && exec("open", [this.url(i)]).catch(() => {}),
@@ -217,7 +290,7 @@ export default class Tasks extends View {
       m: () => i && this.pickState(i, cx),
       p: () => link?.prs?.[0] && this.openPr(link.prs[0]),
       w: () => link?.tree && this.openTree(link.tree),
-      escape: () => { this.stateFor = null; },
+      c: () => link?.sessions?.[0] && this.openSession(link.sessions[0]),
       R: () => this.refresh(cx),
     }[key];
     if (!act) return;
@@ -228,8 +301,8 @@ export default class Tasks extends View {
   }
 
   reveal() {
-    // Rows are the list's direct children after their group headings: find the row's index.
-    const idx = this.rowIndex?.[this.sel];
+    // The list's children are the state groups: bring the chosen task's group into view.
+    const idx = this.groupOf?.[this.sel];
     if (idx != null) this.scroll.scroll_to_item(idx);
   }
 
@@ -254,53 +327,73 @@ export default class Tasks extends View {
     return t.muted;
   }
 
+  // One task, always one line and the same height: the dot of its state, its ID, the
+  // summary, its PRs and worktree; on the chosen one (or under the pointer) its actions
+  // take the place of its age.
   row(i, n, on, t, now) {
     const link = this.links[i.id];
     const tags = (String(i.summary).match(/^(\s*\[[^\]]*\]\s*)+/) ?? [""])[0].trim();
-    const picking = this.stateFor?.id === i.id;
-    return v_flex().id(`tk-${i.id}`).px(16).py(10).gap(8).cursor_pointer()
+    const hot = on || this.hovered === i.id;
+    const act = (id, label, tip, fn) => div().id(id).flex_none().px(8).h(24).flex().items_center().gap(5).rounded(6)
+      .text_size(12).text_color(t.muted).bg(alpha(t.foreground, "0a")).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click((e, cx) => { cx.stop_propagation(); fn(cx, e); cx.notify(); })
+      .child(label);
+    // Rows sit inset in their card, rounded: the chosen one's fill never meets the card's edge.
+    return h_flex().id(`tk-${i.id}`).h(40).px(12).rounded(8).gap(12).items_center().cursor_pointer()
       .when(on, (e) => e.bg(t.selected))
       .when(!on, (e) => e.hover((s) => s.bg(t.hover)))
+      .on_hover((h, cx) => { this.hovered = h ? i.id : this.hovered === i.id ? null : this.hovered; cx.notify(); })
       .on_click((_e, cx) => { this.sel = n; this.handle.focus(); cx.notify(); })
-      .child(h_flex().gap(10).items_center()
-        .child(div().flex_none().w(96).font_family("JetBrains Mono").text_size(12).text_color(t.dim).child(i.id))
-        .child(div().flex_1().min_w(0).truncate().text_size(13.5).text_color(t.foreground).when(Boolean(tags), (e) => e.tooltip(`${tags} ${short(i.summary)}`)).child(short(i.summary)))
-        .when(Boolean(i.type) && i.type !== "Task", (e) => e.child(this.chip(i.type, t.dim, t)))
-        .when(Boolean(i.priority) && !/normal/i.test(i.priority), (e) => e.child(this.chip(i.priority, /critical|show|urgent|major|high/i.test(i.priority) ? t.blocked : t.muted, t)))
-        .children((link?.prs ?? []).map((p) => {
-          const c = p.state === "MERGED" ? (t.ansi5 ?? t.accent) : p.state === "CLOSED" ? t.dim : p.isDraft ? t.muted : t.ansi2;
-          return div().id(`tk-pr-${i.id}-${p.number}`).flex_none().px(7).h(20).flex().items_center().gap(4).rounded(10).bg(alpha(c, "1f")).text_size(11).text_color(c)
-            .tooltip(`${p.title}\n${p.repo} · ${p.state.toLowerCase()}${p.isDraft ? " · draft" : ""} · p`)
-            .hover((s) => s.opacity(0.8))
-            .on_click((_e, cx) => { cx.stop_propagation(); this.openPr(p); })
-            .child(svg("mods/workspace-chrome/git-compare.svg").size(11).text_color(c))
-            .child(`#${p.number}`);
-        }))
-        .when(Boolean(link?.tree), (e) => e.child(div().id(`tk-wt-${i.id}`).flex_none().px(7).h(20).flex().items_center().gap(4).rounded(10).bg(alpha(t.muted, "1a")).text_size(11).text_color(t.muted)
-          .tooltip(`${link.tree.branch}\n${link.tree.path.replace(home(), "~")} · w`)
-          .hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => { cx.stop_propagation(); this.openTree(link.tree); })
-          .child(svg("mods/workspace-chrome/git-branch.svg").size(11)).child("worktree")))
-        .child(div().flex_none().w(34).flex().justify_end().text_size(11).text_color(t.dim).child(ago(i.updated, now))))
-      // The chosen one: its actions, and the states when picking one.
-      .when(on, (e) => e.child(h_flex().pl(106).gap(6).items_center().flex_wrap()
-        .child(this.button(`tk-open-${i.id}`, "Open ↗", t, () => exec("open", [this.url(i)]).catch(() => {}), "enter"))
-        .child(this.button(`tk-start-${i.id}`, "Start in Claude", t, () => this.start(i), "s: a new tab with the project's start-task skill"))
-        .child(this.button(`tk-state-${i.id}`, picking ? "Cancel" : `State: ${i.state}`, t, (cx) => this.pickState(i, cx), "m"))
-        .when(picking, (e) => e.children(this.stateFor.values == null
-          ? [div().text_size(12).text_color(t.dim).child("Loading states…")]
-          : this.stateFor.values.map((v, k) => div().id(`tk-sv-${i.id}-${k}`).flex_none().px(9).h(24).flex().items_center().gap(5).rounded(6)
-              .bg(v === i.state ? alpha(this.stateColor(v, t), "26") : alpha(t.foreground, "08")).text_size(12)
-              .text_color(v === i.state ? this.stateColor(v, t) : t.foreground).cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => { cx.stop_propagation(); if (v !== i.state) this.setState(i, v, cx); })
-              .child(div().text_color(t.dim).child(String(k + 1))).child(div().child(v)))))));
+      .child(div().flex_none().w(84).font_family("JetBrains Mono").text_size(11.5).text_color(t.dim).child(i.id))
+      .child(div().flex_1().min_w(0).truncate().text_size(13.5).text_color(t.foreground).when(Boolean(tags), (e) => e.tooltip(`${tags} ${short(i.summary)}`)).child(short(i.summary)))
+      .when(Boolean(i.type) && i.type !== "Task", (e) => e.child(this.chip(i.type, t.dim, t)))
+      .when(Boolean(i.priority) && !/normal/i.test(i.priority), (e) => e.child(this.chip(i.priority, /critical|show|urgent|major|high/i.test(i.priority) ? t.blocked : t.muted, t)))
+      // The same short chip everywhere; the session's name is in the tooltip.
+      .children((link?.sessions ?? []).map((x) => div().id(`tk-se-${i.id}-${x.terminal}`).flex_none().px(7).h(20).flex().items_center().gap(4).rounded(10)
+        .bg(alpha("#d97757", "26")).text_size(11).text_color("#d97757")
+        .tooltip(`Claude session: ${x.name} · c`)
+        .hover((s) => s.opacity(0.8))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openSession(x); })
+        .child(svg("mods/workspace-chrome/terminal.svg").size(11).flex_none())
+        .child(div().child("Claude"))))
+      .children((link?.prs ?? []).map((p) => {
+        const c = p.state === "MERGED" ? (t.ansi5 ?? t.accent) : p.state === "CLOSED" ? t.dim : p.isDraft ? t.muted : t.ansi2;
+        return div().id(`tk-pr-${i.id}-${p.number}`).flex_none().px(7).h(20).flex().items_center().gap(4).rounded(10).bg(alpha(c, "1f")).text_size(11).text_color(c)
+          .tooltip(`${p.title}\n${p.repo} · ${p.state.toLowerCase()}${p.isDraft ? " · draft" : ""} · p`)
+          .hover((s) => s.opacity(0.8))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openPr(p); })
+          .child(svg("mods/workspace-chrome/git-compare.svg").size(11).text_color(c))
+          .child(`#${p.number}`);
+      }))
+      .when(Boolean(link?.tree), (e) => e.child(div().id(`tk-wt-${i.id}`).flex_none().px(7).h(20).flex().items_center().gap(4).rounded(10).bg(alpha(t.muted, "1a")).text_size(11).text_color(t.muted)
+        .tooltip(`${link.tree.branch}\n${link.tree.path.replace(home(), "~")} · w`)
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openTree(link.tree); })
+        .child(svg("mods/workspace-chrome/git-branch.svg").size(11)).child("worktree")))
+      // One fixed-width slot at the right: the age, or the actions on the chosen row, so the
+      // chips before it never move.
+      .child(h_flex().flex_none().w(196).gap(4).justify_end()
+        .when(!hot, (e) => e.child(div().text_size(11).text_color(t.dim).child(ago(i.updated, now))))
+        .when(hot, (e) => e
+          .child(act(`tk-open-${i.id}`, "Open ↗", "Open in YouTrack · enter", () => exec("open", [this.url(i)]).catch(() => {})))
+          .child(act(`tk-start-${i.id}`, "Start", "A new tab with the project's start-task skill · s", () => this.start(i)))
+          .child(act(`tk-state-${i.id}`, "State ▾", "Change its state · m", (cx, e) => this.pickState(i, cx, e)))));
   }
 
   render(cx) {
     const t = theme();
+    if (props()?.stateMenu) return this.stateMenu(t);
     const now = Date.now();
     this.focusedHere = this.handle.is_focused?.() ?? false;
+    // A state picked in the popup.
+    const req = shared("tasks.setState");
+    if (req?.at && req.at !== this.lastReq) {
+      this.lastReq = req.at;
+      const i = this.issues.find((x) => x.id === req.id);
+      if (i && i.state !== req.name) cx.spawn(async (cx) => this.setState(i, req.name, req.type, cx));
+    }
     // Herdr moving its focus onto this pane gives it the keyboard (as the review dashboard).
     const f = focused(), want = shared(FOCUS_KEY);
     if (f?.pane && want?.pane === f.pane && this.focusStamp !== want.at && panes().some((p) => p.pane === f.pane && p.mod === "tasks")) {
@@ -314,29 +407,32 @@ export default class Tasks extends View {
     const groups = this.groups();
     const total = this.issues.length;
     this.sel = Math.min(this.sel, Math.max(0, total - 1));
-    const items = [];
-    this.rowIndex = [];
+    this.groupOf = [];
     let n = 0;
-    for (const g of groups) {
+    // Each state: its name over a card of its tasks, the card as tall as they are.
+    const blocks = groups.map((g, gi) => {
       const c = this.stateColor(g.state, t);
-      items.push(h_flex().px(16).pt(14).pb(6).gap(8).items_center().text_size(11.5)
-        .child(div().size(7).rounded(4).bg(c))
-        .child(div().font_semibold().text_color(t.muted).child(g.state.toUpperCase()))
-        .child(div().text_color(t.dim).child(String(g.list.length))));
-      for (const i of g.list) {
-        this.rowIndex[n] = items.length;
-        items.push(this.row(i, n, this.focusedHere && n === this.sel, t, now));
+      const rows = g.list.map((i, k) => {
+        this.groupOf[n] = gi;
+        const r = this.row(i, n, this.focusedHere && n === this.sel, t, now);
         n++;
-      }
-    }
+        return k === 0 ? r : v_flex().child(div().mx(12).my(2).h(1).bg(alpha(t.foreground, "0c"))).child(r);
+      });
+      return v_flex().flex_none().w_full().gap(8).when(gi > 0, (e) => e.pt(18))
+        .child(h_flex().px(4).gap(8).items_center().text_size(11.5)
+          .child(div().size(7).rounded(4).bg(c))
+          .child(div().font_semibold().text_color(t.muted).child(g.state.toUpperCase()))
+          .child(div().text_color(t.dim).child(String(g.list.length))))
+        .child(v_flex().w_full().p(4).rounded(12).border_1().border_color(t.border).bg(cardBg(t)).children(rows));
+    });
     const note = this.note && now - this.note.at < 4000 ? this.note.text : null;
     if (note) cx.timer.after(4100, (cx) => cx.notify());
-    const keys = [["j/k", "task"], ["enter", "open"], ["s", "start in Claude"], ["m", "state"], ["p", "PR"], ["w", "worktree"], ["R", "refresh"], ["[ ]", "dashboards"], ["?", "all keys"]];
+    const keys = [["j/k", "task"], ["enter", "open"], ["s", "start in Claude"], ["m", "state"], ["c", "its session"], ["p", "PR"], ["w", "worktree"], ["R", "refresh"], ["[ ]", "dashboards"], ["?", "all keys"]];
     return v_flex().id("tk-root").size_full().min_h(0).when(!glassy(t), (e) => e.bg(t.background)).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .on_mouse_down("left", (_e, cx) => { this.handle.focus(); cx.notify(); })
-      .child(v_flex().w_full().flex_1().min_h(0).max_w(1200).mx_auto().px(28).pt(24).pb(16)
+      .child(v_flex().w_full().flex_1().min_h(0).max_w(1100).mx_auto().px(28).pt(24).pb(16)
         .child(h_flex().gap(12).items_center().mb(18)
           .child(v_flex().flex_1().gap(4)
             .child(div().text_size(22).font_semibold().child("Tasks"))
@@ -346,9 +442,9 @@ export default class Tasks extends View {
             ? svg("mods/workspace-chrome/spinner.svg").size(16).text_color(t.dim).spin(900)
             : this.button("tk-refresh", "↻ Refresh", t, (cx) => this.refresh(cx))))
         .when(Boolean(this.error), (e) => e.child(div().mb(14).px(12).py(8).rounded(8).bg(alpha(t.blocked, "1f")).text_color(t.blocked).text_size(12.5).child(this.error)))
-        .child(v_flex().id("tk-list").flex_1().min_h(0).rounded(12).border_1().border_color(t.border).bg(cardBg(t)).overflow_y_scrollbar().track_scroll(this.scroll)
+        .child(v_flex().id("tk-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
           .when(!total, (e) => e.child(div().py(40).w_full().flex().justify_center().text_size(14).text_color(t.muted).child(this.loading ? "Loading…" : "Nothing on you")))
-          .children(items))
+          .children(blocks))
         .child(h_flex().mt(14).gap(14).text_size(11).text_color(t.dim)
           .when(!this.focusedHere, (e) => e.child(div().child("Click here for keys")))
           .when(this.focusedHere, (e) => e.children(keys.map(([k, what]) => h_flex().gap(5).child(div().px(4).rounded(3).bg(t.raised).text_color(t.muted).child(k)).child(div().child(what)))))));

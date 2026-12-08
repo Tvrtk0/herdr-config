@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, theme, run, spaces, agents, panes, shared, setShared, home, focused, nextCommand, readTextFile, appHome, openOverlay } from "herdr";
+import { exec, theme, run, spaces, agents, panes, shared, setShared, home, focused, nextCommand, readTextFile, appHome, openOverlay, window } from "herdr";
 
 // The Home space's three dashboards (my-agents keeps them as its tabs): [ and ] step through
 // them, ? shows every key.
@@ -132,7 +132,7 @@ export default class ReviewDashboard extends View {
         cx.notify();
       }
     });
-    cx.timer.every(EVERY, (cx) => this.refresh(cx));
+    cx.timer.every(EVERY, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
     // Ages tick once a minute.
     cx.timer.every(60000, (cx) => cx.notify());
     cx.spawn(async (cx) => {
