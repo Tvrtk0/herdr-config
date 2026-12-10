@@ -187,6 +187,12 @@ export default class ReviewDashboard extends View {
         const lists = await Promise.all(repos.map((r) => exec("gh", ["pr", "list", "--repo", r, "--state", "open", "--limit", "200", "--json", "number,headRefName,baseRefName,title"])));
         this.stacks = {};
         repos.forEach((r, i) => { try { this.stacks[r] = JSON.parse(lists[i].stdout || "[]"); } catch { this.stacks[r] = []; } });
+        // Your PRs again, now with their stacks: which chain, where in it, how long it is.
+        const own = shared("review.own");
+        if (own?.prs) setShared("review.own", { ...own, prs: own.prs.map((p) => {
+          const st = this.stackOf({ repo: p.repository.nameWithOwner, number: p.number });
+          return st ? { ...p, stack: { root: `${p.repository.nameWithOwner}#${st.chain[0].number}`, at: st.at, of: st.chain.length, base: st.base } } : p;
+        }) });
         this.error = null;
         localStorage.setItem("data", JSON.stringify(data));
         localStorage.setItem("at", String(this.at));

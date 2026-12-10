@@ -391,7 +391,15 @@ export default class ReviewPrs extends View {
         );
     };
     // Your own open PRs (the dashboard's list), the newest opened first: one line each with what it waits on.
-    const own = [...(shared("review.own")?.prs ?? [])].sort((a, b) => Date.parse(b.createdAt ?? b.updatedAt) - Date.parse(a.createdAt ?? a.updatedAt));
+    // A stack keeps together, in its own order (from the PR on the base branch down), where
+    // its newest member would stand.
+    const byNew = [...(shared("review.own")?.prs ?? [])].sort((a, b) => Date.parse(b.createdAt ?? b.updatedAt) - Date.parse(a.createdAt ?? a.updatedAt));
+    const own = [];
+    for (const p of byNew) {
+      if (own.includes(p)) continue;
+      if (!p.stack) { own.push(p); continue; }
+      own.push(...byNew.filter((q) => q.stack?.root === p.stack.root).sort((a, b) => a.stack.at - b.stack.at));
+    }
     const ciColor = { SUCCESS: t.ansi2, FAILURE: t.ansi1, ERROR: t.ansi1, PENDING: t.working, EXPECTED: t.working };
     const ownRow = (pr) => h_flex()
       .id(`rp-own-${pr.url}`)
@@ -406,7 +414,18 @@ export default class ReviewPrs extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(`${pr.title}\n${pr.repository.nameWithOwner} · ${pr.ci ? `checks ${pr.ci.toLowerCase()}` : "no checks"}`)
       .on_click(() => this.diff(pr))
-      .child(div().size(6).flex_none().rounded(3).bg(ciColor[pr.ci] ?? t.dim))
+      // Its checks: one small dot. A stack's dots sit on a quiet line that joins them, in the
+      // colour of the list's own lines, so only the dots carry colour.
+      .child((() => {
+        const i = own.indexOf(pr), prev = own[i - 1], next = own[i + 1];
+        const same = (q) => Boolean(pr.stack) && q?.stack?.root === pr.stack.root;
+        const line = alpha(t.foreground, "33");
+        return v_flex().flex_none().w(8).h(26).items_center()
+          .when(Boolean(pr.stack), (e) => e.tooltip(`Stack ${pr.stack.at + 1}/${pr.stack.of} on ${pr.stack.base}`))
+          .child(div().w(2).flex_1().bg(same(prev) ? line : "#00000000"))
+          .child(div().size(6).flex_none().rounded(3).bg(ciColor[pr.ci] ?? t.dim))
+          .child(div().w(2).flex_1().bg(same(next) ? line : "#00000000"));
+      })())
       .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
       .child(div().flex_1().min_w(0).truncate().text_color(pr.draft ? t.muted : t.foreground).child(short(pr.title)))
       .when(Boolean(pr.draft), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("draft")))
