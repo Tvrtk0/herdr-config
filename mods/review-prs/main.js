@@ -411,8 +411,18 @@ export default class ReviewPrs extends View {
       .child(div().flex_1().min_w(0).truncate().text_color(pr.draft ? t.muted : t.foreground).child(short(pr.title)))
       .when(Boolean(pr.draft), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("draft")))
       .when(pr.changes > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).tooltip("Changes requested").child("±")))
-      .when(pr.openThreads > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.muted).tooltip(`${pr.openThreads} open threads`).child(`💬${pr.openThreads}`)))
-      .when(pr.approvals > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi2).tooltip(`${pr.approvals} approvals`).child(`✓${pr.approvals}`)));
+      // Three fixed columns, so the numbers line up row under row: the others' comments
+      // (brighter while threads are open), your replies, approvals. An empty one keeps its room.
+      .child((() => {
+        const mine = pr.mineComments ?? 0, theirs = (pr.comments ?? 0) - mine;
+        // Plain, tight columns: the others' count, ↩ your replies, ✓ approvals.
+        const cell = (text, color, w) => h_flex().flex_none().w(w).items_center().justify_end().text_size(11).text_color(color).when(Boolean(text), (x) => x.child(div().child(text)));
+        return h_flex().id(`rp-own-c-${pr.number}`).flex_none().gap(2).items_center()
+          .tooltip(`${theirs} comment${theirs === 1 ? "" : "s"} from others · ${mine} yours${pr.openThreads ? ` · ${pr.openThreads} open thread${pr.openThreads === 1 ? "" : "s"}` : ""} · ${pr.approvals ?? 0} approval${pr.approvals === 1 ? "" : "s"}`)
+          .child(cell(theirs > 0 ? String(theirs) : "", pr.openThreads > 0 ? t.foreground : t.muted, 16))
+          .child(cell(mine > 0 ? `↩${mine}` : "", t.dim, 22))
+          .child(cell(pr.approvals > 0 ? `✓${pr.approvals}` : "", t.ansi2, 20));
+      })());
     const label = (text, n) => h_flex().h(24).px(8).gap(6).flex_none().items_center().text_size(11.5).font_medium().text_color(t.dim)
       .child(div().child(text)).when(n > 0, (el) => el.child(div().text_size(11).child(String(n))));
     const rows = [

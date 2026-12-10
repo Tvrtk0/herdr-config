@@ -792,6 +792,13 @@ export default class ClaudeReader extends View {
     return v_flex().w_full().gap(page ? 16 : 10).text_size(page ? 15.5 : 14).when(page, (e) => e.line_height(1.65)).text_color(t.foreground)
       .children(parts.map((p, i) => {
         const key = `${x.id}-${i}`;
+        // A markdown table is drawn 0 tall every other frame (a wide one, at least): the answer
+        // went from 2955 to 38 and back, and the chat jumped with it. Its part keeps the last
+        // real height as its least, so a frame without the table moves nothing.
+        const table = !p.code && !p.quote && /^\s*\|.*\|\s*$/m.test(p.text);
+        if (table) return div().w_full().when(page && Boolean(p.head) && i > 0, (e) => e.pt(12)).when(Boolean(this.tableH?.[key]), (e) => e.min_h(this.tableH[key]))
+          .child(div().id(`rd-tbl-${key}`).w_full().on_size_change((size) => { if (size.height > 20) (this.tableH ??= {})[key] = size.height; })
+            .child(link(TextView.markdown(`rd-${key}`, p.text).selectable(true))));
         if (!p.code && !p.quote) return div().w_full().when(page && Boolean(p.head) && i > 0, (e) => e.pt(12)).child(link(TextView.markdown(`rd-${key}`, p.text).selectable(true)));
         // A fence that names its language, in reading mode: Herdr's code view, coloured.
         if (page && p.code && p.lang) return div().w_full().relative()
@@ -883,14 +890,15 @@ export default class ClaudeReader extends View {
       .child(div().pt(1).flex_none().w(12).child(running
         ? svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)
         : div().text_color(i.failed ? t.ansi1 : i.done ? t.ansi2 : t.dim).child(i.failed ? "✗" : i.done ? "✓" : "·")))
+      // What it does leads (Claude's own words for the call); the tool is a small tag after it.
       .child(v_flex().flex_1().min_w(0)
-        .child(h_flex().gap(6).min_w(0)
-          .child(div().flex_none().font_medium().text_color(i.failed ? t.ansi1 : running ? t.working : t.muted).child(i.name))
-          .child(div().flex_1())
+        .child(h_flex().gap(6).min_w(0).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(i.failed ? t.ansi1 : running ? t.foreground : t.muted)
+            .when(running, (x) => x.font_medium()).child(i.what || i.name))
+          .when(Boolean(i.what), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(alpha(t.foreground, "0a")).text_size(10).text_color(t.dim).child(i.name)))
           .when(Boolean(i.file && (i.add || i.del)), (e) => e.child(h_flex().flex_none().gap(4).text_size(11)
             .child(div().text_color(t.ansi2).child(`+${i.add ?? 0}`)).child(div().text_color(t.ansi1).child(`−${i.del ?? 0}`))))
-          .child(div().flex_none().text_size(11).text_color(t.dim).child(dur(i.began, i.ended))))
-        .when(Boolean(i.what), (e) => e.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(i.what))));
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(dur(i.began, i.ended)))));
   }
 
   // Where an entry starts in the chat: the measured heights above it, the gaps between entries
@@ -1193,7 +1201,7 @@ export default class ClaudeReader extends View {
     col = col
         // No plan: the turn's tools, the last few
         .when(!steps.length && plainTools.length > 0 && !wrap, (e) => e.child(v_flex().gap(2)
-          .child(label(`ALATI · ${plainTools.length}`))
+          .child(label(`STEPS · ${plainTools.length}`))
           .children(plainTools.slice(-6).map((i) => this.stepLine(i, t, status)))));
     col = col
         // Subagents of this request: what each does, its kind, running or done and how long
@@ -1513,6 +1521,7 @@ export default class ClaudeReader extends View {
           this.fontAt = (this.fontAt + 1) % READ_FONTS.length;
           try { localStorage.setItem("readFont", String(this.fontAt)); } catch {}
           this.heights = {};
+          this.tableH = {};
           cx.notify();
         })
         .child(div().font_semibold().when(Boolean(this.readFont()), (x) => x.font_family(this.readFont())).child("Aa"))
@@ -1618,7 +1627,7 @@ export default class ClaudeReader extends View {
       .on_mouse_down("left", (_e, cx) => { if (Date.now() - (this.notesClickAt ?? 0) > 100) this.handle.focus(); cx.notify(); })
       .when(part === "reading", (e) => e.bg(t.popover).child(this.bar(t, p)))
       .child(h_flex().flex_1().min_h(0).w_full()
-      .on_size_change((size, cx) => { if (Math.abs(size.width - (this.readW ?? 0)) >= 1) { this.readW = size.width; cx.notify(); } })
+      .on_size_change((size, cx) => { if (Math.abs(size.width - (this.readW ?? 0)) >= 1) { this.readW = size.width; this.tableH = {}; cx.notify(); } })
       .when(part === "reading", (e) => e.child(this.toc(t)))
       .child(div().id("rd-view").flex_1().min_w(0).h_full().relative().overflow_hidden()
         .on_size_change((size, cx) => { if (Math.abs(size.height - st.view) >= 1) { st.view = size.height; cx.notify(); } })

@@ -691,6 +691,9 @@ const STATUS_COLOR = (t, s) => (s === "A" ? t.ansi2 : s === "D" ? t.ansi1 : s ==
 export default class PrDiff extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    // Your GitHub login: your own PRs get "Fix with Claude" instead of a review.
+    this.me = localStorage.getItem("me") || null;
+    if (!this.me) exec("gh", ["api", "user", "--jq", ".login"]).then((r) => { if (r.code === 0 && r.stdout.trim()) { this.me = r.stdout.trim(); localStorage.setItem("me", this.me); this.redraw(); } }).catch(() => {});
     // Scroll positions belong to element ids; this copy's own keep tabs from sharing them.
     this.uid = Math.random().toString(36).slice(2, 10);
     this.repo = p.repo;
@@ -1792,7 +1795,8 @@ export default class PrDiff extends View {
     const state = th.resolved ? "Resolved" : th.outdated ? "Outdated" : "Open";
     const tone = th.resolved || th.outdated ? t.dim : t.blocked;
     const head = h_flex().gap(8).items_center().text_size(11.5)
-      .child(div().flex_none().px(6).h(18).rounded(4).flex().items_center().text_size(10.5).font_semibold().bg(alpha(tone, "26")).text_color(tone).child(state))
+      // Only a resolved or outdated thread says so: open is the default, and the header counts them.
+      .when(state !== "Open", (e) => e.child(div().flex_none().px(6).h(18).rounded(4).flex().items_center().text_size(10.5).font_semibold().bg(alpha(tone, "26")).text_color(tone).child(state)))
       .when(Boolean(item.loose), (e) => e.child(div().flex_none().text_color(t.dim).child(`line ${th.line ?? th.originalLine ?? "?"} (no longer in the diff)`)))
       .child(div().flex_none().font_semibold().child(first.author))
       .child(div().flex_none().text_color(t.dim).child(`${th.comments.length > 1 ? `${th.comments.length} comments · ` : ""}${ago(th.comments.at(-1).at)}`))
@@ -1878,7 +1882,7 @@ export default class PrDiff extends View {
   conversationView(t) {
     const conv = this.conversation ?? [];
     if (!conv.length) return div();
-    return v_flex().max_w(860).mt(28)
+    return v_flex().w_full().mt(28)
       .child(h_flex().gap(8).items_center().mb(10).pb(6).border_b(1).border_color(t.border)
         .child(div().text_size(15).font_semibold().child("Conversation"))
         .child(div().text_size(12).text_color(t.dim).child(String(conv.length))))
@@ -2185,10 +2189,10 @@ export default class PrDiff extends View {
       const tone = th.resolved || th.outdated ? t.dim : t.blocked;
       const state = th.resolved ? "Resolved" : th.outdated ? "Outdated" : "Open";
       const folded = th.resolved && !this.expanded?.has(th.id);
-      return v_flex().id(`cm-${th.id}`).mb(8).p(10).gap(8).rounded(8).border_1().border_color(th.resolved ? t.border : alpha(t.blocked, "66")).bg(cardBg(t))
+      return v_flex().id(`cm-${th.id}`).mb(8).p(10).gap(8).rounded(8).border_1().border_color(t.border).bg(cardBg(t))
         .child(h_flex().id(`cm-h-${th.id}`).gap(8).items_center().text_size(12).cursor_pointer()
           .on_click((_e, cx) => { this.goToThread(th); cx.notify(); })
-          .child(div().flex_none().px(6).h(18).rounded(4).flex().items_center().text_size(10.5).font_semibold().bg(alpha(tone, "26")).text_color(tone).child(state))
+          .when(state !== "Open", (e) => e.child(div().flex_none().px(6).h(18).rounded(4).flex().items_center().text_size(10.5).font_semibold().bg(alpha(tone, "26")).text_color(tone).child(state)))
           .child(div().flex_1().min_w(0).truncate().text_color(t.accent).tooltip("Show in the diff")
             .child(`${th.path.split("/").pop()}${th.line ? `:${th.line}` : th.originalLine ? ` (was :${th.originalLine})` : ""}`))
           .child(div().flex_none().text_color(t.dim).child(`${th.comments[0].author} · ${ago(th.comments.at(-1).at)}${th.comments.length > 1 ? ` · ${th.comments.length} comments` : ""}`))
@@ -2206,7 +2210,7 @@ export default class PrDiff extends View {
       .child(v_flex().w_full().max_w(940).mx_auto()
         .child(h_flex().gap(8).items_center().mb(10).pb(6).border_b(1).border_color(t.border)
           .child(div().text_size(15).font_semibold().child("Review threads"))
-          .child(div().text_size(12).text_color(open ? t.blocked : t.dim).child(threads.length ? `${open} open of ${threads.length}` : "none")))
+          .child(div().text_size(12).text_color(t.dim).child(threads.length ? `${open} open of ${threads.length}` : "none")))
         .children(threads.map(card))
         .child(this.conversationView(t))));
   }
@@ -2527,7 +2531,47 @@ export default class PrDiff extends View {
     run("pane.focus", { pane: mine.pane });
   }
 
+  // Your own PR's open threads, to a new Claude session in its branch's worktree (or the
+  // repo): it reads them, fixes what holds, commits locally, and posts nothing.
+  async startFix() {
+    const local = await LOCAL;
+    const repoCfg = (local.worktreeRepos ?? []).find((r) => r.gh === this.repo) ?? null;
+    const branch = this.info?.headRefName ?? "";
+    const expand = (d) => String(d ?? "~").replace(/^~(?=\/|$)/, home());
+    let folder = expand(repoCfg?.dir ?? (REVIEWERS[this.repo] ?? REVIEWERS.default).dir);
+    // The worktree that has the branch out, if there is one.
+    const wt = await exec("git", ["-C", folder, "worktree", "list", "--porcelain"]).catch(() => null);
+    if (wt?.code === 0) {
+      let path = null;
+      for (const line of wt.stdout.split("\n")) {
+        if (line.startsWith("worktree ")) path = line.slice(9);
+        if (line === `branch refs/heads/${branch}` && path) { folder = path; break; }
+      }
+    }
+    const open = (this.threads ?? []).filter((th) => !th.resolved).length;
+    const task = `My PR ${this.url} (${this.repo}#${this.number}, branch ${branch}) has ${open} open review thread${open === 1 ? "" : "s"}. `
+      + `Read every unresolved thread (gh api graphql, reviewThreads with isResolved false) and the code it points at. `
+      + `Work on branch ${branch}: use this folder if it has the branch out, else check it out in a new worktree. `
+      + `For each thread decide whether the reviewer is right. Where they are, fix it; where not, keep the code and say why. `
+      + `Run the checks that cover what you changed and commit the fixes locally. Do not push, do not reply on GitHub and do not resolve threads. `
+      + `End with one line per thread: what you changed or why not, and the reply you would post.`;
+    const space = spaces().find((sp) => sp.name.toLowerCase() === String(repoCfg?.id ?? "").toLowerCase());
+    const q = (x) => `'${String(x).replace(/'/g, `'\\''`)}'`;
+    run("tab.new", { ...(space ? { space: space.id } : {}), name: `fix #${this.number}`, folder,
+      argv: ["/bin/zsh", "-lc", `cd ${q(folder)} && exec claude ${q(task)}`] });
+  }
+
   agentButton(t) {
+    const own = Boolean(this.me) && this.info?.author?.login === this.me;
+    if (own) {
+      const open = (this.threads ?? []).filter((th) => !th.resolved).length;
+      return div().id("fix-agent").flex_none().px(10).h(24).flex().items_center().gap(6).rounded(6).text_size(11.5).cursor_pointer()
+        .when(open > 0, (e) => e.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.9)))
+        .when(open === 0, (e) => e.border_1().border_color(t.border).text_color(t.dim))
+        .tooltip(open ? `A new Claude session reads the ${open} open thread${open === 1 ? "" : "s"}, fixes what holds and commits locally (no push, no replies)` : "No open threads")
+        .on_click(() => { if (open) this.startFix(); })
+        .child(open ? `Fix ${open} with Claude` : "No open threads");
+    }
     const a = this.reviewAgent();
     const base = div().id("review-agent").flex_none().px(10).h(24).flex().items_center().gap(6).rounded(6).text_size(11.5).cursor_pointer();
     if (!a) {
@@ -2620,6 +2664,9 @@ export default class PrDiff extends View {
     const changes = reviews.filter((r) => r.state === "CHANGES_REQUESTED").length;
     const ci = ciOf(this.checks ?? []);
     const tc = this.threadCount();
+    // Every comment a person left: on lines (replies too), in the conversation, as review text.
+    const nComments = (this.threads ?? []).reduce((n, th) => n + th.comments.length, 0)
+      + (this.conversation ?? []).filter((c) => !c.bot && (c.body ?? "").trim()).length;
     const [tag, title] = splitTitle(info?.title ?? "");
     const files = this.files.length;
     const fact = (color, text, tip, dot = true) => h_flex().flex_none().gap(6).items_center().text_size(12).text_color(color)
@@ -2662,7 +2709,8 @@ export default class PrDiff extends View {
         .when(Boolean(ciFact), (e) => e.child(ciFact))
         .when(approvals > 0, (e) => e.child(fact(t.ansi2, `${approvals} approved`, null)))
         .when(changes > 0, (e) => e.child(fact(t.ansi1, "Changes requested", null)))
-        .when(tc.all > 0, (e) => e.child(fact(tc.open ? t.blocked : t.dim, tc.open ? `${tc.open} open thread${tc.open > 1 ? "s" : ""}` : `${tc.all} resolved`, `${tc.open} open of ${tc.all} threads`)))
+        .when(tc.open > 0, (e) => e.child(fact(t.blocked, `${tc.open} open thread${tc.open > 1 ? "s" : ""}`, `${tc.open} open of ${tc.all} threads`)))
+        .when(nComments > 0, (e) => e.child(fact(t.dim, `${nComments} comment${nComments > 1 ? "s" : ""}`, `${nComments} comments: on lines, in the conversation and in reviews${tc.all ? ` · ${tc.all - tc.open} of ${tc.all} threads resolved` : ""}`)))
         .child(h_flex().flex_none().gap(6).items_center().text_size(12)
           .child(div().text_color(t.ansi2).child(`+${add}`))
           .child(div().text_color(t.ansi1).child(`−${del}`))
@@ -2681,7 +2729,7 @@ export default class PrDiff extends View {
     const counts = {
       desc: null,
       files: [`${viewed}/${this.files.length}`, viewed === this.files.length && this.files.length ? t.ansi2 : null],
-      comments: [tc.all + (this.conversation?.length ?? 0) ? `${tc.open} open` : "0", tc.open ? t.blocked : null],
+      comments: [tc.open ? `${nComments} · ${tc.open} open` : String(nComments), null],
       agent: this.drafts?.list?.length ? [String(this.drafts.list.length), null] : null,
     };
     const tabBar = div().flex_none().px(18).border_b(1).border_color(t.border).child(h_flex().w_full().gap(2)

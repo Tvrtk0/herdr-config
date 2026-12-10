@@ -51,7 +51,9 @@ const QUERY = `query($q:String!){search(query:$q,type:ISSUE,first:60){nodes{... 
 number title url isDraft createdAt updatedAt additions deletions changedFiles headRefName
 author{login} repository{nameWithOwner}
 latestReviews(first:30){nodes{author{login} state}}
-reviewThreads(first:100){nodes{isResolved}}
+reviewThreads(first:100){nodes{isResolved comments(first:50){totalCount nodes{author{login}}}}}
+comments(first:100){nodes{author{__typename login}}}
+reviews(first:50){nodes{body author{__typename login}}}
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}`;
 
 const SECTIONS = [
@@ -86,6 +88,10 @@ function ago(iso, now) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
+// Your GitHub login, to tell your comments from the others' (filled once, kept).
+let ME = (() => { try { return localStorage.getItem("me") || null; } catch { return null; } })();
+if (!ME) exec("gh", ["api", "user", "--jq", ".login"]).then((r) => { if (r.code === 0 && r.stdout.trim()) { ME = r.stdout.trim(); try { localStorage.setItem("me", ME); } catch {} } }).catch(() => {});
+
 function shape(p) {
   const reviews = p.latestReviews?.nodes ?? [];
   const threads = p.reviewThreads?.nodes ?? [];
@@ -106,6 +112,15 @@ function shape(p) {
     changes: reviews.filter((r) => r.state === "CHANGES_REQUESTED").length,
     threads: threads.length,
     openThreads: threads.filter((t) => !t.isResolved).length,
+    // Every comment a person left: on lines (each thread's replies too), in the conversation,
+    // and as review text. Bots (CI reports) do not count.
+    comments: threads.reduce((n, t) => n + (t.comments?.totalCount ?? 0), 0)
+      + (p.comments?.nodes ?? []).filter((c) => c.author?.__typename !== "Bot").length
+      + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && r.author?.__typename !== "Bot").length,
+    // Of those, yours (replies on your own PR, notes on someone else's).
+    mineComments: !ME ? 0 : threads.reduce((n, t) => n + (t.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length, 0)
+      + (p.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length
+      + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && r.author?.login === ME).length,
     ci: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
   };
 }
@@ -165,7 +180,7 @@ export default class ReviewDashboard extends View {
           ...SECTIONS.filter((x) => x.id.startsWith("only:")).flatMap((x) => data[x.id] ?? []),
         ].filter((p) => !p.draft);
         // Your own open PRs, for the small list above Review in the sidebar.
-        setShared("review.own", { at: Date.now(), prs: (data.mine ?? []).map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, createdAt: p.created, draft: p.draft, approvals: p.approvals, changes: p.changes, openThreads: p.openThreads, ci: p.ci, repository: { nameWithOwner: p.repo } })) });
+        setShared("review.own", { at: Date.now(), prs: (data.mine ?? []).map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, createdAt: p.created, draft: p.draft, approvals: p.approvals, changes: p.changes, openThreads: p.openThreads, comments: p.comments, mineComments: p.mineComments, ci: p.ci, repository: { nameWithOwner: p.repo } })) });
         setShared("review.feed", { at: Date.now(), prs: waiting.map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, repository: { nameWithOwner: p.repo }, author: { login: p.author } })) });
         // Stacks: every open PR of these repos, head and base branches, one cheap list per repo.
         const repos = [...new Set(Object.values(data).flat().map((p) => p.repo))];
@@ -478,7 +493,10 @@ export default class ReviewDashboard extends View {
     if (pr.approvals > 0) out.push(this.chip(`✓ ${pr.approvals} approved`, t.ansi2, t, `${pr.approvals} approval${pr.approvals > 1 ? "s" : ""}`));
     if (pr.changes > 0) out.push(this.chip(`✗ changes requested`, t.ansi1, t, "Changes requested"));
     if (pr.openThreads > 0) out.push(this.chip(`${pr.openThreads} open thread${pr.openThreads > 1 ? "s" : ""}`, t.blocked, t, `${pr.openThreads} open of ${pr.threads} threads`));
-    else if (pr.threads > 0) out.push(this.chip(`${pr.threads} resolved`, t.dim, t, `${pr.threads} threads, all resolved`));
+    // Every comment a person left (lines, conversation, review text), resolved or not.
+    const theirs = (pr.comments ?? 0) - (pr.mineComments ?? 0);
+    if (pr.comments > 0) out.push(this.chip(pr.mineComments ? `💬 ${theirs} · ${pr.mineComments} yours` : `💬 ${pr.comments}`, t.dim, t,
+      `${theirs} from others, ${pr.mineComments ?? 0} yours${pr.threads ? ` · ${pr.threads - pr.openThreads} of ${pr.threads} threads resolved` : ""}`));
     return out;
   }
 
