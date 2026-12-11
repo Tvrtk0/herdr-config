@@ -301,7 +301,7 @@ export default class Picker extends View {
     const open = new Set((space?.tabs ?? []).map((tb) => tb.name));
     const prs = (shared(PRS_KEY) ?? [])
       .filter((pr) => !open.has(`#${pr.number}`))
-      .map((pr) => ({ kind: "pr", pr, score: fuzzy(f, `#${pr.number} ${pr.title} ${pr.author?.login ?? ""} ${pr.repository.nameWithOwner}`) }))
+      .map((pr) => ({ kind: "pr", pr, score: fuzzy(f, `#${pr.number} ${pr.title} ${pr.author?.login ?? pr.author ?? ""} ${pr.repository.nameWithOwner}`) }))
       .filter((r) => r.score >= 0)
       .sort((a, b) => (f ? b.score - a.score : 0));
     if (prs.length) out.push({ kind: "head", w: space ?? { id: "review", name: "review" }, label: "Waiting for your review" }, ...prs);

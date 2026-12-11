@@ -47,19 +47,9 @@ const FIRST = [];
 // Home's tabs: review requests per repo, then my own open PRs (any repo).
 const TABS = [{ id: "your", label: "Your PRs", section: "mine", review: false }];
 
-const QUERY = `query($q:String!){search(query:$q,type:ISSUE,first:60){nodes{... on PullRequest{
-number title url isDraft createdAt updatedAt additions deletions changedFiles headRefName
-author{login} repository{nameWithOwner}
-latestReviews(first:30){nodes{author{login} state}}
-reviewThreads(first:100){nodes{isResolved comments(first:50){totalCount nodes{author{login}}}}}
-comments(first:100){nodes{author{__typename login}}}
-reviews(first:50){nodes{body author{__typename login}}}
-commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}`;
 
-const SECTIONS = [
-  { id: "waiting", title: "Waiting for your review", q: "is:open is:pr review-requested:@me archived:false", review: true },
-  { id: "mine", title: "Your open PRs", q: "is:open is:pr author:@me archived:false", review: false },
-];
+
+
 
 // local.json's repos into the tables above. A repo marked onlyNeedingReview lists only the
 // PRs that still need a review (review:required), from a search of its own.
@@ -70,12 +60,10 @@ function useLocal(local) {
   FIRST.splice(0, FIRST.length, ...repos.map((r) => r.repo));
   TABS.splice(0, TABS.length - 1, ...repos.map((r) => ({
     id: r.label, label: r.label, repo: r.repo, review: true,
-    section: r.onlyNeedingReview ? `only:${r.repo}` : "waiting",
+    // review-prs already applies onlyNeedingReview to what it publishes.
+    section: "waiting",
   })));
-  for (const r of repos.filter((x) => x.onlyNeedingReview)) {
-    if (SECTIONS.some((s) => s.id === `only:${r.repo}`)) continue;
-    SECTIONS.push({ id: `only:${r.repo}`, q: `repo:${r.repo} is:pr is:open review-requested:@me review:required archived:false`, keepOrder: false });
-  }
+
 }
 
 // A color at some opacity, whether it came as #rrggbb or already #rrggbbaa.
@@ -88,42 +76,7 @@ function ago(iso, now) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
-// Your GitHub login, to tell your comments from the others' (filled once, kept).
-let ME = (() => { try { return localStorage.getItem("me") || null; } catch { return null; } })();
-if (!ME) exec("gh", ["api", "user", "--jq", ".login"]).then((r) => { if (r.code === 0 && r.stdout.trim()) { ME = r.stdout.trim(); try { localStorage.setItem("me", ME); } catch {} } }).catch(() => {});
 
-function shape(p) {
-  const reviews = p.latestReviews?.nodes ?? [];
-  const threads = p.reviewThreads?.nodes ?? [];
-  return {
-    repo: p.repository.nameWithOwner,
-    number: p.number,
-    title: p.title,
-    url: p.url,
-    draft: p.isDraft,
-    author: p.author?.login ?? "ghost",
-    branch: p.headRefName,
-    created: p.createdAt,
-    updated: p.updatedAt,
-    add: p.additions,
-    del: p.deletions,
-    files: p.changedFiles,
-    approvals: reviews.filter((r) => r.state === "APPROVED").length,
-    changes: reviews.filter((r) => r.state === "CHANGES_REQUESTED").length,
-    threads: threads.length,
-    openThreads: threads.filter((t) => !t.isResolved).length,
-    // Every comment a person left: on lines (each thread's replies too), in the conversation,
-    // and as review text. Bots (CI reports) do not count.
-    comments: threads.reduce((n, t) => n + (t.comments?.totalCount ?? 0), 0)
-      + (p.comments?.nodes ?? []).filter((c) => c.author?.__typename !== "Bot").length
-      + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && r.author?.__typename !== "Bot").length,
-    // Of those, yours (replies on your own PR, notes on someone else's).
-    mineComments: !ME ? 0 : threads.reduce((n, t) => n + (t.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length, 0)
-      + (p.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length
-      + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && r.author?.login === ME).length,
-    ci: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
-  };
-}
 
 const order = (a, b) => {
   const r = (x) => (FIRST.indexOf(x.repo) + 1 || FIRST.length + 1);
@@ -133,8 +86,7 @@ const order = (a, b) => {
 
 export default class ReviewDashboard extends View {
   init(_props, cx) {
-    this.data = JSON.parse(localStorage.getItem("data") ?? "{}");
-    this.at = Number(localStorage.getItem("at")) || 0;
+    // The PRs come from review-prs (shared "review.feed" and "review.own"); see the getters.
     this.tab = localStorage.getItem("tab") ?? TABS[0].id;
     // Drafts in the review tabs: hidden unless asked for (D).
     this.showDrafts = localStorage.getItem("showDrafts") === "1";
@@ -147,62 +99,24 @@ export default class ReviewDashboard extends View {
         cx.notify();
       }
     });
-    cx.timer.every(EVERY, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
+    // review-prs fetches on its own schedule; this only reads.
     // Ages tick once a minute.
     cx.timer.every(60000, (cx) => cx.notify());
     cx.spawn(async (cx) => {
       useLocal(await LOCAL);
       if (!TABS.some((tb) => tb.id === this.tab)) this.tab = TABS[0].id;
-      this.refresh(cx);
-    });
-  }
-
-  refresh(cx) {
-    if (this.loading) return;
-    this.loading = true;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const results = await Promise.all(SECTIONS.map((s) => exec("gh", ["api", "graphql", "-f", `q=${s.q}`, "-f", `query=${QUERY}`])));
-        const data = {};
-        SECTIONS.forEach((s, i) => {
-          const r = results[i];
-          if (r.code !== 0) throw new Error(r.stderr.trim() || `gh exited ${r.code}`);
-          data[s.id] = (JSON.parse(r.stdout)?.data?.search?.nodes ?? []).filter((p) => p.number).map(shape);
-          if (!s.keepOrder) data[s.id].sort(order);
-        });
-        this.data = data;
-        this.at = Date.now();
-        // One fetch for everyone: the sidebar and the picker read this instead of asking GitHub.
-        const only = new Set(SECTIONS.filter((x) => x.id.startsWith("only:")).map((x) => x.id.slice(5)));
-        const waiting = [
-          ...(data.waiting ?? []).filter((p) => !only.has(p.repo)),
-          ...SECTIONS.filter((x) => x.id.startsWith("only:")).flatMap((x) => data[x.id] ?? []),
-        ].filter((p) => !p.draft);
-        // Your own open PRs, for the small list above Review in the sidebar.
-        setShared("review.own", { at: Date.now(), prs: (data.mine ?? []).map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, createdAt: p.created, draft: p.draft, approvals: p.approvals, changes: p.changes, openThreads: p.openThreads, comments: p.comments, mineComments: p.mineComments, ci: p.ci, repository: { nameWithOwner: p.repo } })) });
-        setShared("review.feed", { at: Date.now(), prs: waiting.map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, repository: { nameWithOwner: p.repo }, author: { login: p.author } })) });
-        // Stacks: every open PR of these repos, head and base branches, one cheap list per repo.
-        const repos = [...new Set(Object.values(data).flat().map((p) => p.repo))];
-        const lists = await Promise.all(repos.map((r) => exec("gh", ["pr", "list", "--repo", r, "--state", "open", "--limit", "200", "--json", "number,headRefName,baseRefName,title"])));
-        this.stacks = {};
-        repos.forEach((r, i) => { try { this.stacks[r] = JSON.parse(lists[i].stdout || "[]"); } catch { this.stacks[r] = []; } });
-        // Your PRs again, now with their stacks: which chain, where in it, how long it is.
-        const own = shared("review.own");
-        if (own?.prs) setShared("review.own", { ...own, prs: own.prs.map((p) => {
-          const st = this.stackOf({ repo: p.repository.nameWithOwner, number: p.number });
-          return st ? { ...p, stack: { root: `${p.repository.nameWithOwner}#${st.chain[0].number}`, at: st.at, of: st.chain.length, base: st.base } } : p;
-        }) });
-        this.error = null;
-        localStorage.setItem("data", JSON.stringify(data));
-        localStorage.setItem("at", String(this.at));
-      } catch (e) {
-        this.error = String(e?.message ?? e);
-      }
-      this.loading = false;
       cx.notify();
     });
   }
+
+  // Everything below reads review-prs' published lists.
+  get data() { return { waiting: shared("review.feed")?.prs ?? [], mine: shared("review.own")?.prs ?? [] }; }
+  get loading() { return Boolean(shared("review.feed")?.loading || shared("review.own")?.loading); }
+  get error() { return shared("review.feed")?.error ?? shared("review.own")?.error ?? null; }
+  get at() { return shared("review.feed")?.at ?? 0; }
+
+  // Refresh asks the owner; its loading and error show here when it publishes them.
+  refresh() { run("review-prs.refresh"); }
 
   // The PR's tab in the review space: the open one, else a new one. Returns its id.
   openPr(pr, show = true) {
@@ -508,23 +422,11 @@ export default class ReviewDashboard extends View {
 
   // A PR's stack: the chain from the PR whose base is not another open PR, down to the last
   // one built on it. Null when the PR stands alone.
+  // A PR's stack as review-prs published it: the chain (number, title), its place, the base.
   stackOf(pr) {
-    const all = this.stacks?.[pr.repo] ?? [];
-    if (!all.length) return null;
-    const byHead = new Map(all.map((p) => [p.headRefName, p]));
-    const me = all.find((p) => p.number === pr.number);
-    if (!me) return null;
-    let root = me;
-    for (let i = 0; i < 40 && byHead.has(root.baseRefName); i++) root = byHead.get(root.baseRefName);
-    const chain = [root];
-    for (let i = 0; i < 40; i++) {
-      const kid = all.find((p) => p.baseRefName === chain.at(-1).headRefName);
-      if (!kid) break;
-      chain.push(kid);
-    }
-    if (chain.length < 2) return null;
-    const at = chain.findIndex((p) => p.number === pr.number);
-    return { chain, at, below: chain[at - 1] ?? null, base: root.baseRefName };
+    const st = pr?.stack;
+    if (!st?.chain?.length) return null;
+    return { chain: st.chain, at: st.at, below: st.chain[st.at - 1] ?? null, base: st.base };
   }
 
   row(pr, section, t, now, selected = false) {

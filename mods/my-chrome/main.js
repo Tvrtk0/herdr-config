@@ -80,12 +80,13 @@ export default class MyChrome extends View {
 
   button(id, icon, tip, action, dot = false) {
     const t = theme();
-    return div().id(id).relative().size(26).flex_none().flex().items_center().justify_center().rounded(6)
+    // Sidebar A: 32×32 buttons, 18px icons drawn at the sidebar's one line weight.
+    return div().id(id).relative().size(32).flex_none().flex().items_center().justify_center().rounded(6)
       .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(action)
-      .child(svg(icon.includes("/") ? icon : `mods/workspace-chrome/${icon}.svg`).size(15))
+      .child(svg(icon.includes("/") ? icon : `icons/sb18-${icon}.svg`).size(18))
       .when(dot, (el) => el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg(t.accent)));
   }
 

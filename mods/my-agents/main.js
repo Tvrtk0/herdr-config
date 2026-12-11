@@ -2,7 +2,7 @@
 // A viewed done agent stays in Done until left.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, home, readTextFile, exec, appHome, hc } from "herdr";
 // A space's colour (shared "space.colors", the same in every mod that draws space letters).
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
@@ -25,6 +25,164 @@ function keepColors(sp) {
   }
   if (changed) setShared("space.colors", kept);
 }
+// Which repo lives in which folder (local.json "worktreeRepos"), to join sessions to PRs.
+const LOCAL = readTextFile(`${appHome()}/local.json`)
+  .then((t) => { try { return JSON.parse(t ?? "{}") ?? {}; } catch { return {}; } })
+  .catch(() => ({}));
+let REPO_DIRS = [];
+LOCAL.then((l) => { REPO_DIRS = (l.worktreeRepos ?? []).filter((r) => r.gh && r.dir).map((r) => ({ id: r.id, gh: r.gh, dir: String(r.dir).replace(/^~(?=\/|$)/, home()).replace(/\/+$/, "") })); });
+
+// The space a repo's work belongs in: one whose folder is in the repo, else one named after it.
+function spaceForRepo(repo, sp) {
+  const r = REPO_DIRS.find((x) => x.gh === repo);
+  if (!r) return null;
+  // Named after the repo first (spaces' folders are often just where they were made); never
+  // Home or the review space, which hold no work rows.
+  const ok = sp.filter((w) => !["home", "review"].includes(w.name.toLowerCase()));
+  return ok.find((w) => w.name.toLowerCase() === String(r.id ?? "").toLowerCase())
+    ?? ok.find((w) => w.folder && (w.folder === r.dir || w.folder.startsWith(`${r.dir}/`))) ?? null;
+}
+
+// Claude on a PR's branch, in a new tab of the space it belongs in: in the worktree that has the
+// branch out, else in the repo, asked to check it out (a worktree in a bare repo) and wait.
+// A PR's view as a tab of the given space (the space of the session working on it): its tab
+// there if open, else a new one.
+function openPrView(p, spaceId) {
+  const sp = spaces().find((x) => x.id === spaceId);
+  if (!sp) { setShared("review.open", { repository: p.repository, number: p.number, url: p.url, title: p.title, at: Date.now() }); run("review-prs.open"); return; }
+  const name = `#${p.number}`;
+  const isView = (tb) => panes().some((q) => q.tab === tb.id && q.mod === "pr-diff") && tb.name === name;
+  let tab = sp.tabs.find(isView);
+  if (!tab) {
+    run("tab.new", { space: sp.id, name, mod: "pr-diff", props: { repo: p.repo, number: p.number, url: p.url } });
+    tab = spaces().find((x) => x.id === sp.id)?.tabs.find((tb) => tb.name === name);
+  }
+  run("space.select", { id: sp.id });
+  if (tab) run("tab.select", { id: tab.id });
+}
+
+async function startOnBranch(pr, space) {
+  const r = REPO_DIRS.find((x) => x.gh === pr.repo);
+  if (!r) return;
+  let folder = r.dir, has = false;
+  const wt = await exec("git", ["-C", r.dir, "worktree", "list", "--porcelain"]).catch(() => null);
+  if (wt?.code === 0) {
+    let path = null;
+    for (const line of wt.stdout.split("\n")) {
+      if (line.startsWith("worktree ")) path = line.slice(9);
+      if (line === `branch refs/heads/${pr.headRefName}` && path) { folder = path; has = true; break; }
+    }
+  }
+  const task = has
+    ? `This is the worktree of my PR ${pr.url} (branch ${pr.headRefName}). Look at where it stands and wait for me.`
+    : `Check out branch ${pr.headRefName} of my PR ${pr.url} (in a new worktree if this folder is a bare repo container), then wait for me.`;
+  const q = (x) => `'${String(x).replace(/'/g, `'\\''`)}'`;
+  run("tab.new", { ...(space ? { space: space.id } : {}), name: pr.headRefName, folder,
+    argv: ["/bin/zsh", "-lc", `cd ${q(folder)} && exec claude ${q(task)}`] });
+}
+
+// Your PRs (review-prs publishes them in "review.own") joined to the Claude sessions working
+// on them: the session's own folder (the session-bridge file's cwd: Claude's, not the
+// terminal's, which stays where it started) is in the PR's repo and its branch is the PR's
+// head. A PR in a stack brings the stack's other PRs of yours with it, base first.
+const branchCache = {};
+async function branchOf(dir) {
+  const c = branchCache[dir];
+  if (c && Date.now() - c.at < 30000) return c.branch;
+  const r = await exec("git", ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"]).catch(() => null);
+  const branch = r?.code === 0 ? r.stdout.trim() : null;
+  branchCache[dir] = { branch: branch && branch !== "HEAD" ? branch : null, at: Date.now() };
+  return branchCache[dir].branch;
+}
+// What a session made: the PRs its own PR-creating commands printed and the branches its
+// commands created or pushed (owns.py reads its transcript, from where it last stopped).
+const ownsCache = {};
+async function ownsOf(transcript) {
+  const c = ownsCache[transcript] ?? { size: 0, prs: new Set(), branches: new Set() };
+  const size = Number((await exec("stat", ["-f", "%z", transcript]).catch(() => null))?.stdout ?? 0);
+  if (size > c.size) {
+    const r = await exec("python3", ["-I", `${appHome()}/mods/my-agents/owns.py`, transcript, String(c.size)]).catch(() => null);
+    try {
+      const got = JSON.parse(r?.stdout ?? "null");
+      if (got) {
+        for (const k of got.prs) c.prs.add(k);
+        for (const b of got.branches) if (!["origin", "HEAD", "master", "main"].includes(b)) c.branches.add(b);
+        c.size = got.size;
+      }
+    } catch {}
+  }
+  ownsCache[transcript] = c;
+  return c;
+}
+
+// The branches a repo has on its remote (git ls-remote), kept a minute.
+const remoteCache = {};
+async function remoteBranches(repoDir) {
+  const c = remoteCache[repoDir];
+  if (c && Date.now() - c.at < 60000) return c.set;
+  const r = await exec("git", ["-C", repoDir, "ls-remote", "--heads", "origin"]).catch(() => null);
+  const set = new Set((r?.code === 0 ? r.stdout : "").split("\n").map((l) => l.split("refs/heads/")[1]).filter(Boolean));
+  remoteCache[repoDir] = { set: r?.code === 0 ? set : (c?.set ?? set), at: Date.now() };
+  return remoteCache[repoDir].set;
+}
+
+// Your PRs (review-prs publishes them in "review.own") go to the session that made them, for
+// as long as it lives and the PR is open: a PR its own command opened, else a PR on a branch it
+// created or pushed, else the branch its folder has out. One session can hold many PRs; a
+// stack's other PRs of yours come along.
+async function joinPrs(list) {
+  const own = shared("review.own")?.prs ?? [];
+  const out = new Map();
+  if (!own.length) return out;
+  const best = new Map(); // "repo#n" -> { address, score }
+  // Branches a session made and pushed that have no PR yet (and never had one: a closed or
+  // merged PR's branch does not count).
+  const done = new Set(shared("review.own")?.closedBranches ?? []);
+  const loose = new Map(); // address -> [{ repo, branch }]
+  for (const a of list) {
+    if (a.app !== "claude-code" || a.address.includes("/")) continue;
+    let b = null;
+    try { b = JSON.parse((await readTextFile(`${home()}/.claude/state/session/${a.address}.json`)) ?? "null"); } catch {}
+    if (!b?.cwd) continue;
+    const made = b.transcript ? await ownsOf(b.transcript) : null;
+    const here = await branchOf(b.cwd);
+    const rd = REPO_DIRS.find((x) => b.cwd === x.dir || b.cwd.startsWith(`${x.dir}/`));
+    if (rd && made?.branches.size) {
+      const remote = await remoteBranches(rd.dir);
+      const withPr = new Set(own.filter((p) => p.repo === rd.gh).map((p) => p.headRefName));
+      const bare = [...made.branches].filter((br) => remote.has(br) && !withPr.has(br) && !done.has(`${rd.gh}:${br}`));
+      if (bare.length) loose.set(a.address, bare.map((branch) => ({ repo: rd.gh, branch })));
+    }
+    (globalThis.__branchHere ??= {})[a.address] = here;
+    for (const p of own) {
+      const k = `${p.repo}#${p.number}`;
+      const score = made?.prs.has(k) ? 3 : made?.branches.has(p.headRefName) ? 2 : here && here === p.headRefName ? 1 : 0;
+      if (!score) continue;
+      if (!best.has(k) || best.get(k).score < score) best.set(k, { address: a.address, score });
+    }
+  }
+  for (const [address, branches] of loose) out.set(address, { prs: [], branches, repo: branches[0].repo });
+  for (const [k, { address }] of best) {
+    const pr = own.find((p) => `${p.repo}#${p.number}` === k);
+    const cur = out.get(address) ?? { prs: [], branches: [], repo: pr.repo };
+    cur.prs.push(pr);
+    out.set(address, cur);
+  }
+  for (const v of out.values()) {
+    for (const p of [...v.prs]) if (p.stack) for (const q of own) if (q.stack?.root === p.stack.root && !v.prs.includes(q)) v.prs.push(q);
+    // Stacks together, base first; newest work first otherwise.
+    v.prs.sort((x, y) => {
+      const rx = x.stack?.root ?? `${x.repo}#${x.number}`, ry = y.stack?.root ?? `${y.repo}#${y.number}`;
+      if (rx === ry) return (x.stack?.at ?? 0) - (y.stack?.at ?? 0);
+      return Date.parse(y.updated) - Date.parse(x.updated);
+    });
+    v.branches ??= [];
+    v.pr = v.prs[0] ?? null;
+    v.branch = v.prs.length === 1 && !v.branches.length ? v.pr.headRefName : null;
+  }
+  return out;
+}
+
 const alpha = (c, a) => ((c ?? "").length === 9 ? c.slice(0, 7) : c ?? "#888888") + a;
 
 // Moves a tab to another space (the tab menu asks through shared "tab.move"). Herdr has no
@@ -252,6 +410,8 @@ export default class Agents extends View {
         if (c === "home") goHome(null, cx);
         // cmd-shift-b: the keyboard to this list, and back to where it was.
         if (c === "focus") this.toggleFocus(cx);
+        if (c === "menuact") this.menuAct(cx);
+        if (c === "asleep") { this.folded.has("asleep") ? this.folded.delete("asleep") : this.folded.add("asleep"); this.saveFolded(); }
         if (c.startsWith("home:")) goHome(c.slice(5), cx);
         // "my-agents.movetab:<tab id>:<space id>": the same move without the menu.
         if (c.startsWith("movetab:")) { const [, id, space] = c.split(":"); setShared("tab.move", { id, space, at: Date.now() }); moveTab(cx); }
@@ -261,7 +421,12 @@ export default class Agents extends View {
     // autoSteps and the tab bar follow Herdr's live data: they run after a draw (see render),
     // which Herdr does whenever spaces, panes, agents or focus change. No timer for them.
     this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]"));
+    // Sessions woken from Asleep: address -> when; awake for a day, then asleep again if idle.
+    try { this.woken = JSON.parse(localStorage.getItem("woken") ?? "{}") ?? {}; } catch { this.woken = {}; }
     // The critter's frames, where Herdr looks for icons (a new file in the linked mod is not seen until restart).
+    // Sidebar A's icons, at 18 and 14 (two files each: svg() can't set the stroke).
+    for (const n of ["plus", "server", "search", "settings", "agents", "compare", "tasks", "branch", "stats", "news"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/sb/18/${n}.svg`, `${appHome()}/icons/sb18-${n}.svg`]).catch(() => {});
+    for (const n of ["plus", "chev-d", "chev-r", "refresh", "pr", "x", "check"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/sb/14/${n}.svg`, `${appHome()}/icons/sb14-${n}.svg`]).catch(() => {});
     for (const n of ["home-agents", "home-tasks", "home-stats", "home-news"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/${n}.svg`, `${appHome()}/icons/my-agents-${n}.svg`]).catch(() => {});
     for (const n of ["work-a", "cheer", "wave", "arm-up", "arm-out", "nap"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/crab-${n}.svg`, `${appHome()}/icons/my-agents-crab-${n}.svg`]).catch(() => {});
     this.pressed = null;
@@ -284,7 +449,7 @@ export default class Agents extends View {
     this.askedNames = {};
     // Names: on any change of tabs, agents or names (see render), and every 6 s for Claude's own
     // name (a file), while the window is seen.
-    cx.timer.every(6000, (cx) => { if (window()?.visible !== false) this.syncNames(cx); });
+    cx.timer.every(6000, (cx) => { if (window()?.visible !== false) { this.syncNames(cx); this.rejoin(cx); } });
     // Renaming from the sidebar: a double-click on a row.
     this.renaming = null;
     this.nameInput = InputState.new({ placeholder: "Session name" });
@@ -292,6 +457,7 @@ export default class Agents extends View {
     this.nameInput.on("blur", (_e, cx) => { this.renaming = null; if (this.renameByKeys) { this.renameByKeys = false; this.handle.focus(); } cx.notify(); });
     this.handle = cx.focus_handle();
     this.cur = 0;
+    this.listScroll = ScrollHandle.new();
   }
 
   loadDrafts(cx) {
@@ -312,7 +478,7 @@ export default class Agents extends View {
   }
 
   saveFolded() {
-    localStorage.setItem("folded", JSON.stringify([...this.folded].filter((id) => id.startsWith("sp-") || id === "pinned")));
+    localStorage.setItem("folded", JSON.stringify([...this.folded].filter((id) => id.startsWith("sp-") || id === "pinned" || id === "asleep")));
   }
 
   // The review chip: where the review is; on an approved one under the pointer, Close.
@@ -453,6 +619,86 @@ export default class Agents extends View {
     run(want ? "layout.show" : "layout.hide", { id: "tabs" });
   }
 
+  // Sessions joined to your PRs, worked out off the draw (it reads files and asks git).
+  rejoin(cx) {
+    if (this.joining) return;
+    this.joining = true;
+    cx.spawn(async (cx) => {
+      try {
+        const next = await joinPrs(agents());
+        const sig = (m) => [...m].map(([k, v]) => `${k}:${v.prs.map((p) => p.number).join("+")}`).join(",");
+        if (sig(next) !== sig(this.joined ?? new Map())) { this.joined = next; cx.notify(); }
+        else this.joined = next;
+      } finally { this.joining = false; }
+    });
+  }
+
+  // A plain scroll area only reveals a child, so the middle is reached by revealing the right
+  // neighbour: the row whose edge lands where the cursor's row would sit centred.
+  centerCursor() {
+    const h = this.rowH ?? [], gap = 3, top = 4;
+    const at = this.cursorChild;
+    if (at == null || at < 0 || !h.length) return;
+    const y = (i) => top + h.slice(0, i).reduce((n, x) => n + (x ?? 0) + gap, 0);
+    const view = this.listScroll.viewport_size().height, off = this.listScroll.offset().y;
+    if (!view) return;
+    const want = Math.max(0, y(at) + (h[at] ?? 0) / 2 - view / 2);
+    if (want > off + 2) {
+      let j = at;
+      while (j < h.length - 1 && y(j) + (h[j] ?? 0) < want + view) j++;
+      this.listScroll.scroll_to_item(j);
+    } else if (want < off - 2) {
+      let j = at;
+      while (j > 0 && y(j) > want) j--;
+      this.listScroll.scroll_to_item(j);
+    }
+  }
+
+  // Back among the sessions for a day (then asleep again if it is still idle).
+  wake(address, cx) {
+    this.woken[address] = Date.now();
+    for (const [k, at] of Object.entries(this.woken)) if (Date.now() - at > 2 * 86400000) delete this.woken[k];
+    try { localStorage.setItem("woken", JSON.stringify(this.woken)); } catch {}
+    cx?.notify();
+  }
+
+  // A right-click menu's choice (my-menu hands it back through shared "menu.act").
+  menuAct(cx) {
+    const m = shared("menu.act");
+    if (!m || m.mod !== "my-agents" || Date.now() - (m.at ?? 0) > 5000) return;
+    setShared("menu.act", null);
+    const pr = m.pr, sp = spaces().find((x) => x.id === m.space);
+    if (m.do === "prview" && pr) openPrView(pr, m.space);
+    if (m.do === "claude" && pr) startOnBranch(pr, sp);
+    if (m.do === "session") showPane(m.pane);
+    if (m.do === "rename") { const a = agents().find((x) => x.address === m.address); if (a) this.startRename(a, m.name, cx); }
+    if (m.do === "copy") exec("sh", ["-c", 'printf %s "$1" | LANG=en_US.UTF-8 pbcopy', "sh", m.text]).catch(() => {});
+    if (m.do === "close") run("tab.close", { id: m.tab });
+    if (m.do === "wake") this.wake(m.address, cx);
+  }
+
+  // The menu for a row: what it can do, then (for a session) where its tab can move.
+  rowMenu(entries) {
+    const items = entries.filter(Boolean).map(([label, d]) => d.url ? [label, "open-url", { url: d.url }] : d.move ? [label, "move-tab", d.move] : [label, "act", { mod: "my-agents", ...d }]);
+    openOverlay({ mod: "my-menu", kind: "popup", width: 240, height: 12 + items.length * 30, props: { tab: "items", items } });
+  }
+
+  // A drop on a space (its header or any of its rows): a space dragged there moves to its
+  // place; a session dragged there moves its whole tab into that space.
+  dropOn(w, cx) {
+    const sp = spaces();
+    const was = this.pressed, agent = this.dragAgent;
+    this.pressed = null; this.over = null; this.dragAgent = null; this.dropSpace = null;
+    if (agent && agent.space !== w.id) {
+      setShared("tab.move", { id: agent.tab, space: w.id, at: Date.now() });
+      moveTab(cx);
+    } else if (was && was !== w.id) {
+      const i = sp.findIndex((x) => x.id === w.id);
+      if (i >= 0) run("space.move", { id: was, index: i + 1 });
+    }
+    cx.notify();
+  }
+
   startRename(a, current, cx) {
     this.renaming = a.address;
     this.nameInput.set_value(current ?? "");
@@ -462,15 +708,18 @@ export default class Agents extends View {
   }
 
   toggleFocus(cx) {
-    if (this.handle.is_focused?.()) { this.giveBack(); return; }
+    if (this.handle.is_focused?.()) { this.giveBack(cx); return; }
     this.prevPane = focused()?.pane ?? null;
     this.jumpToFocused = true;
     this.handle.focus();
     cx.notify();
   }
 
-  giveBack() {
+  giveBack(cx) {
     if (this.prevPane) run("pane.focus", { pane: this.prevPane });
+    // The cursor ring is drawn while this list has the keys: redraw once they have left.
+    cx?.timer.after(60, (cx) => cx.notify());
+    cx?.timer.after(250, (cx) => cx.notify());
   }
 
   // The list by keyboard: j/k move, enter opens, space/h/l fold, r renames, p pins, n new
@@ -479,7 +728,7 @@ export default class Agents extends View {
     if (this.renaming) return;
     const m = e.modifiers ?? {};
     if (m.platform || m.control || m.alt) return;
-    const key = e.key === "enter" ? "enter" : e.key === "escape" ? "escape" : e.key === "space" ? "space" : e.key_char ?? e.key;
+    const key = e.key === "enter" ? "enter" : e.key === "escape" ? "escape" : e.key === "space" ? "space" : e.key === "tab" ? "tab" : e.key_char ?? e.key;
     const nav = this.nav ?? [];
     const it = nav[Math.min(this.cur, nav.length - 1)];
     const sp = spaces();
@@ -492,7 +741,8 @@ export default class Agents extends View {
       g: () => { if (Date.now() - (this.lastG ?? 0) < 1000) { this.cur = 0; this.lastG = 0; } else this.lastG = Date.now(); },
       enter: () => {
         if (!it) return;
-        if (it.kind === "agent") showPane(prPaneOf(it.a)?.pane ?? it.a.pane);
+        if (it.kind === "pr") openPrView(it.pr, it.g.space?.id);
+        else if (it.kind === "agent") { if (it.asleep) this.wake(it.a.address, cx); showPane(prPaneOf(it.a)?.pane ?? it.a.pane); }
         else if (it.g.space) run("space.select", { id: it.g.space.id });
       },
       space: () => { if (!it) return; if (it.kind === "group") fold(it.g.id); else if (it.subs) fold(it.a.address); },
@@ -503,6 +753,10 @@ export default class Agents extends View {
         if (it.kind === "agent" && !prPaneOf(it.a)) { this.renameByKeys = true; this.startRename(it.a, it.name, cx); }
         else if (it.kind === "group" && it.g.space) run("space.rename", { id: it.g.space.id });
       },
+      c: () => { if (it?.kind === "pr") startOnBranch(it.pr, it.g.space); },
+      w: () => { if (it?.asleep) this.wake(it.a.address, cx); },
+      // zz: the cursor's row to the middle of the list.
+      z: () => { if (Date.now() - (this.lastZ ?? 0) < 1000) { this.lastZ = 0; this.centerCursor(); } else this.lastZ = Date.now(); },
       p: () => { if (it?.kind === "agent") run("terminal.pin", { terminal: it.a.address, pinned: !it.a.pinned }); },
       n: () => {
         const w = it?.g?.space;
@@ -519,8 +773,10 @@ export default class Agents extends View {
         if (armed) { this.closeArm = null; this.closeReview(it.a, cx); }
         else { this.closeArm = { address: it.a.address, at: Date.now() }; cx.timer.after(3100, (cx) => cx.notify()); }
       },
-      escape: () => this.giveBack(),
-      q: () => this.giveBack(),
+      escape: () => this.giveBack(cx),
+      q: () => this.giveBack(cx),
+      // Tab: on to the Review section below (Tab there comes back).
+      tab: () => { run("review-prs.focus"); cx.timer.after(60, (cx) => cx.notify()); cx.timer.after(250, (cx) => cx.notify()); },
       "?": () => openOverlay({ mod: "keys-help", kind: "dialog", width: 760, height: 0.86, props: { context: "sidebar" } }),
     }[key];
     if (!act) return;
@@ -714,6 +970,9 @@ export default class Agents extends View {
       const ags = agents();
       const names = `${spaces().flatMap((sp) => sp.tabs.map((tb) => `${tb.id}:${tb.name}`)).join("|")}#${ags.map((a) => a.address).join(",")}#${terminals().map((x) => x.labels?.["my.name"] ?? "").join(",")}`;
       if (names !== this.namesSig) { this.namesSig = names; this.syncNames(cx); }
+      const ownAt = shared("review.own")?.at ?? 0;
+      const joinSig = `${ags.map((a) => a.address).join(",")}#${ownAt}`;
+      if (joinSig !== this.joinSig) { this.joinSig = joinSig; this.rejoin(cx); }
       const reviews = ags.filter((a) => prPaneOf(a)).map((a) => `${a.address}:${a.status}`).join(",");
       if (reviews !== this.reviewSig) { this.reviewSig = reviews; this.loadDrafts(cx); }
     });
@@ -721,6 +980,7 @@ export default class Agents extends View {
 
   render(cx) {
     if (!props()?.sortMenu) this.afterDraw(cx);
+    this.joined ??= new Map();
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
@@ -805,6 +1065,135 @@ export default class Agents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
+    const ciColor = (ci) => ({ SUCCESS: t.ansi2, FAILURE: t.ansi1, ERROR: t.ansi1, PENDING: t.working, EXPECTED: t.working })[ci] ?? t.dim;
+    const mono = "JetBrains Mono";
+    // Line 2 of a work row: the PR's checks dot and number (a stack: one dot per PR, base
+    // first), then its branch, mono, right-aligned.
+    const prLine = (prs, branch, key) => h_flex().h(16).gap(6).items_center().text_size(11.5).text_color(t.dim).min_w(0)
+      .child(h_flex().id(`wr-dots-${key}`).flex_none().gap(prs.length > 1 ? 2 : 5).items_center()
+        .when(prs.length > 1, (e) => e.cursor_pointer().tooltip(`${prs.map((p) => `#${p.number}`).join(", ")} · click to fold or show them`).on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          this.openStacks ??= new Set();
+          this.openStacks.has(key) ? this.openStacks.delete(key) : this.openStacks.add(key);
+          cx.notify();
+        }))
+        .children(prs.map((p) => div().size(6).flex_none().rounded(3).bg(p.draft ? t.dim : ciColor(p.ci))))
+        .when(prs.length === 1, (e) => e.child(div().child(`#${prs[0].number}`))))
+      .child(div().flex_1().min_w(0).truncate().flex().justify_end().font_family(mono).text_size(11).child(branch ?? ""));
+    // A stack's PRs under its work row, when opened (click on the dots).
+    // A pushed branch with no PR yet: a grey ring, its name, "no PR".
+    const branchRow = (x) => h_flex().id(`wb-${x.repo}-${x.branch}`).h(28).px(6).gap(7).items_center().rounded(5).text_size(12).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`${x.branch} · pushed, no PR yet · click compares it on GitHub`)
+      .on_click(() => exec("open", [`https://github.com/${x.repo}/compare/${x.branch}`]).catch(() => {}))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.rowMenu([["Compare on GitHub", { url: `https://github.com/${x.repo}/compare/${x.branch}` }], ["Copy branch", { do: "copy", text: x.branch }]]); })
+      .child(div().flex_none().w(8).flex().justify_center().child(div().size(6).rounded(3).border_1().border_color(t.dim)))
+      .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(11.5).text_color(t.muted).child(x.branch))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child("no PR"));
+    const stackList = (prs, branches = [], spaceId = null) => v_flex().pl(31).mt(-2).children(branches.map(branchRow)).children(prs.map((p, k) => {
+      // The line joins PRs of one stack only.
+      const up = k > 0 && Boolean(p.stack) && prs[k - 1].stack?.root === p.stack.root;
+      const down = k < prs.length - 1 && Boolean(p.stack) && prs[k + 1].stack?.root === p.stack.root;
+      const theirs = (p.comments ?? 0) - (p.mineComments ?? 0), mine = p.mineComments ?? 0;
+      const cell = (text, color, w) => h_flex().flex_none().w(w).items_center().justify_end().text_size(11).text_color(color).when(Boolean(text), (x) => x.child(div().child(text)));
+      return h_flex().id(`wp-${p.repo}-${p.number}`).h(28).px(6).gap(7).items_center().rounded(5).text_size(12).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(`#${p.number} · click opens the PR here · right-click for more`)
+        .on_click(() => openPrView(p, spaceId))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.rowMenu([["Open PR view", { do: "prview", pr: p, space: spaceId }], ["Open on GitHub", { url: p.url }], ["Copy branch", { do: "copy", text: p.headRefName }]]);
+        })
+        .child(v_flex().flex_none().w(8).h(28).items_center()
+          .child(div().w(2).flex_1().bg(up ? alpha(t.foreground, "33") : "#00000000"))
+          .child(div().size(6).flex_none().rounded(3).bg(p.draft ? t.dim : ciColor(p.ci)))
+          .child(div().w(2).flex_1().bg(down ? alpha(t.foreground, "33") : "#00000000")))
+        .child(div().flex_none().font_semibold().text_color(t.dim).child(`#${p.number}`))
+        .child(div().flex_1().min_w(0).truncate().font_medium().text_color(p.draft ? t.muted : t.foreground).child(String(p.title).replace(/^(\s*\[[^\]]*\]\s*)+/, "")))
+        .when(Boolean(p.draft), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("draft")))
+        .child(h_flex().flex_none().gap(2)
+          .child(cell(theirs > 0 ? String(theirs) : "", p.openThreads > 0 ? t.foreground : t.muted, 16))
+          .child(cell(mine > 0 ? `↩${mine}` : "", t.dim, 22))
+          .child(cell(p.approvals > 0 ? `✓${p.approvals}` : "", t.ansi2, 20)));
+    }));
+    // A session's menu: open it (and its PR), rename, move its tab to another space, close it.
+    const sessionMenu = (a, name, jn) => [
+      ["Open session", { do: "session", pane: a.pane }],
+      ...(jn?.pr ? [["Open PR view", { do: "prview", pr: jn.pr, space: a.space }], ["Open PR on GitHub", { url: jn.pr.url }]] : []),
+      ["Rename", { do: "rename", address: a.address, name }],
+      ...spaces().filter((x) => x.id !== a.space && !["home", "review"].includes(x.name.toLowerCase())).map((x) => [`Move to: ${x.name}`, { move: { id: a.tab, space: x.id } }]),
+      ["Close tab", { do: "close", tab: a.tab }],
+    ];
+    // An asleep session: its space in front, dim; on hover "Wake" (back in its space for a day)
+    // in place of its age. Opening it wakes it too.
+    const sleeperRow = (a, kbd = false) => {
+      const name = custom.get(a.address) ?? label(a);
+      // Wake shows under the pointer, and on the row the keyboard is on (w wakes it).
+      const hot = this.hovered === a.address || kbd;
+      return h_flex().id(`ag-${a.address}`).h(30).px(8).gap(9).flex_none().items_center().rounded(8).cursor_pointer()
+        .hover((x) => x.bg(t.hover))
+        .tooltip(`${a.space_name} · ${name} · idle for ${duration(now - this.since(a))} · click opens it, Wake (w) brings it back for a day`)
+        .on_hover((on, cx) => { if (on) this.hovered = a.address; else if (this.hovered === a.address) this.hovered = null; cx.notify(); })
+        .on_click((_e, cx) => { this.wake(a.address, cx); showPane(a.pane); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.rowMenu([["Wake for a day", { do: "wake", address: a.address }], ...sessionMenu(a, name, null)]); })
+        .child(div().w(22).h(18).flex_none().opacity(0.7).child(this.crab(t, a)))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(name))
+        // Its space as a quiet chip; Wake takes its place on the row under the pointer or keys.
+        .when(!hot, (e) => e.child(div().flex_none().h(18).px(6).flex().items_center().rounded(4).bg(t.hover).text_size(10).font_semibold().text_color(t.dim).child(String(a.space_name ?? "").toUpperCase())))
+        .when(hot, (e) => e.child(div().id(`wake-${a.address}`).flex_none().h(22).px(8).gap(5).flex().items_center().rounded(5).border_1().border_color(t.border)
+          .text_size(11.5).text_color(t.muted).hover((x) => x.bg(t.border).text_color(t.foreground))
+          .tooltip("Back among its space's sessions for a day · w")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.wake(a.address, cx); })
+          .when(kbd, (x) => x.child(div().px(4).rounded(3).bg(t.raised).text_size(10.5).text_color(t.dim).child("w")))
+          .child(div().child("Wake"))));
+    };
+    const checksWord = (ci) => ({ SUCCESS: "checks pass", FAILURE: "checks fail", ERROR: "checks fail", PENDING: "checks running", EXPECTED: "checks running" })[ci] ?? "no checks";
+    // A Claude session and the PR on its branch, as one two-line row.
+    const workRow = (a, jn) => {
+      const when = this.since(a);
+      const idle = a.status === "idle" && !a.focused;
+      const name = custom.get(a.address) ?? label(a);
+      const key = jn.prs[0] ? `${jn.repo}#${jn.prs[0].number}` : `${jn.repo}:${jn.branches[0].branch}`;
+      const stack = jn.prs.length > 1 ? ` · ${jn.prs.map((p) => `#${p.number}`).join(", ")}` : "";
+      // Several PRs: one line (they are listed right under it, so no summary dots).
+      const many = jn.prs.length + jn.branches.length > 1 || jn.prs.length === 0;
+      const out = [h_flex().id(`ag-${a.address}`).px(8).when(!many, (e) => e.py(8).h(52).items_start()).when(many, (e) => e.h(30).items_center()).flex_none().gap(9).rounded(8).cursor_pointer()
+        .when(a.focused, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .tooltip(jn.pr ? `${name} · ${a.status} · #${jn.pr.number} ${checksWord(jn.pr.ci)}${stack}${jn.branches.length ? ` · ${jn.branches.length} branch${jn.branches.length === 1 ? "" : "es"} without a PR` : ""}` : `${name} · ${a.status} · pushed, no PR yet: ${jn.branches.map((x) => x.branch).join(", ")}`)
+        .on_hover((on, cx) => { if (on) this.hovered = a.address; else if (this.hovered === a.address) this.hovered = null; cx.notify(); })
+        .on_click((e) => { if ((e?.click_count ?? 1) < 2) showPane(a.pane); })
+        .on_mouse_down("left", () => { this.dragAgent = { address: a.address, tab: a.tab, space: a.space }; })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.rowMenu(sessionMenu(a, name, jn)); })
+        .child(div().w(22).h(18).flex_none().child(this.crab(t, a)))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(h_flex().h(18).gap(8).items_center()
+            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(idle ? t.muted : t.foreground).child(name))
+            .child(div().flex_none().w(26).flex().justify_end().text_size(11).text_color(t.dim).child(when ? duration(now - when) : "")))
+          .when(!many, (e) => e.child(prLine(jn.prs, jn.branch ?? "", key))))];
+      if (many) out.push(stackList(jn.prs, jn.branches, a.space));
+      return out;
+    };
+    // A PR of yours with no session: the PR icon in the crab's place; ⏎ / click opens Claude
+    // on its branch.
+    const shortTitle = (x) => String(x ?? "").replace(/^(\s*\[[^\]]*\]\s*)+/, "");
+    const prRow = (p, w) => [h_flex().id(`pr-${p.repo}-${p.number}`).px(8).py(8).h(52).flex_none().gap(9).items_start().rounded(8).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`#${p.number} has no session · ⏎ opens the PR · c starts Claude on its branch`)
+      .on_click(() => openPrView(p.group?.at(-1) ?? p, w?.id))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        const one = p.group?.at(-1) ?? p;
+        this.rowMenu([["Open PR view", { do: "prview", pr: one, space: w?.id }], ["Start Claude on its branch", { do: "claude", pr: one, space: w?.id }], ["Open on GitHub", { url: one.url }], ["Copy branch", { do: "copy", text: one.headRefName }]]);
+      })
+      .child(div().w(22).h(18).flex_none().flex().items_center().justify_center().child(svg("icons/sb14-pr.svg").size(14).text_color(t.dim)))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(h_flex().h(18).gap(8).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(shortTitle((p.group?.at(-1) ?? p).title)))
+          .child(div().flex_none().w(26).flex().justify_end().text_size(11).text_color(t.dim).child(duration(now - Date.parse(p.updated)))))
+        .child(prLine(p.group ?? [p], (p.group?.at(-1) ?? p).headRefName, `${p.repo}#${(p.group?.[0] ?? p).number}`))),
+      ...(p.group && this.openStacks?.has(`${p.repo}#${p.group[0].number}`) ? [stackList(p.group, [], w?.id)] : [])];
+
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
@@ -886,6 +1275,19 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click((e) => { if ((e?.click_count ?? 1) < 2) showPane(prPaneOf(a)?.pane ?? a.pane); })
+        // Dragging: this row starts a session's drag, and takes a drop for its space.
+        .on_mouse_down("left", () => { this.dragAgent = { address: a.address, tab: a.tab, space: a.space }; })
+        .on_mouse_move((_e, cx) => {
+          if (this.pressed !== null && this.over !== a.space) { this.over = a.space; cx.notify(); }
+          if (this.dragAgent && this.dragAgent.address !== a.address && this.dropSpace !== a.space) { this.dropSpace = a.space; cx.notify(); }
+        })
+        .on_mouse_up("left", (_e, cx) => {
+          const w = spaces().find((x) => x.id === a.space);
+          const moving = this.pressed !== null || (this.dragAgent && this.dragAgent.space !== a.space);
+          if (w && moving) { cx.stop_propagation(); this.dropOn(w, cx); }
+        })
+        // Right-click: the session's menu (open, rename, move to another space, close).
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.rowMenu(sessionMenu(a, custom.get(a.address) ?? label(a), null)); })
         .on_mouse_down("left", (e, cx) => { if (e.click_count === 2 && !prPaneOf(a)) { cx.stop_propagation(); this.startRename(a, custom.get(a.address) ?? name, cx); } })
         // The state where the icon was (every row had the same one); the program on hover.
         .child(div().id(`agent-fold-${a.address}`).w(22).h(18).flex_none().flex().items_center().justify_center()
@@ -913,10 +1315,44 @@ export default class Agents extends View {
     keepColors(sp);
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
     // Home is the dashboards' space: they have their own row of icons above (homeRow).
-    for (const w of sp) { if (w.name.toLowerCase() === "home") continue; groups.push({ id: `sp-${w.id}`, space: w, label: w.name, status: null, members: rest.filter((a) => a.space === w.id) }); }
+    // Sidebar A: Home has the dashboards' row; the review space's agents show in Review below.
+    // A session is asleep when it has been idle for more than a day and has no PR: hidden
+    // until its space's pill is opened. Your PRs no session works on are rows of their space.
+    const DAY = 86400000;
+    const joined = this.joined ?? new Map();
+    // Asleep: idle more than a day, no PR, and not woken in the last day.
+    const asleep = (a) => a.status === "idle" && !a.focused && !joined.has(a.address) && !prPaneOf(a) && this.since(a) > 0 && now - this.since(a) > DAY
+      && !(this.woken?.[a.address] && now - this.woken[a.address] < DAY);
+    const usedPr = new Set([...joined.values()].flatMap((j) => j.prs.map((p) => `${p.repo}#${p.number}`)));
+    const loosePrs = (shared("review.own")?.prs ?? []).filter((p) => !usedPr.has(`${p.repo}#${p.number}`));
+    for (const w of sp) {
+      const nm = w.name.toLowerCase();
+      if (nm === "home" || nm === "review") continue;
+      const all = rest.filter((a) => a.space === w.id);
+
+      // A stack of yours with no session is one row (its PRs as dots, base first), where its
+      // newest member would stand.
+      const mine = loosePrs.filter((p) => spaceForRepo(p.repo, sp)?.id === w.id).sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated));
+      const prs = [];
+      for (const p of mine) {
+        if (p.stack && prs.some((x) => x.stack?.root === p.stack.root)) continue;
+        prs.push(p.stack ? { ...p, group: mine.filter((q) => q.stack?.root === p.stack.root).sort((a, b) => a.stack.at - b.stack.at) } : p);
+      }
+      groups.push({ id: `sp-${w.id}`, space: w, label: w.name, status: null, members: all.filter((a) => !asleep(a)), prs });
+    }
     const stray = rest.filter((a) => !sp.some((w) => w.id === a.space));
     if (stray.length) groups.push({ id: "sp-other", label: "Other", status: null, members: stray });
+    // Every asleep session, whatever its space, in one group under all the others (folded
+    // until opened). Waking one puts it back in its space for a day.
+    const sleepers = rest.filter((a) => sp.some((w) => w.id === a.space && !["home", "review"].includes(w.name.toLowerCase())) && asleep(a))
+      .sort((x, y) => this.since(y) - this.since(x));
+    if (sleepers.length) {
+      if (!this.asleepSeeded) { this.asleepSeeded = true; if (!localStorage.getItem("asleepSeen")) { this.folded.add("asleep"); try { localStorage.setItem("asleepSeen", "1"); } catch {} this.saveFolded(); } }
+      groups.push({ id: "asleep", label: "Asleep", status: null, members: sleepers, asleep: true });
+    }
     setAgentOrder(groups.flatMap((g) => g.members).map((a) => a.address));
+    const firstSpace = groups.find((g) => g.space);
+    if (firstSpace) firstSpace.first = true;
 
     const spaceMenu = (w) => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
     // A space's header: its name goes there, the rest of the row folds it (a space with no
@@ -930,10 +1366,11 @@ export default class Agents extends View {
       return h_flex()
         .id(g.id)
         .relative()
-        // A short label with a modest gap above it does the separating.
-        .mt(8)
+        // A short label with a modest gap above it does the separating (none under the
+        // dashboards' row).
+        .mt(g.first ? 0 : 8)
         .px(8)
-        .h(22)
+        .h(30)
         .flex_none()
         .gap(6)
         .items_center()
@@ -950,10 +1387,13 @@ export default class Agents extends View {
             .when(from < i, (line) => line.bottom(0))
             .when(from > i, (line) => line.top(0))))
         .on_mouse_down("left", () => { this.pressed = w.id; this.over = w.id; this.onName = this.nameDown === w.id; this.nameDown = null; })
+        .when(Boolean(this.dragAgent) && this.dropSpace === w.id && this.dragAgent.space !== w.id, (el) => el.bg(alpha(t.accent ?? t.foreground, "2e")))
         .on_mouse_move((_e, cx) => {
           if (this.pressed !== null && this.over !== w.id) { this.over = w.id; cx.notify(); }
+          if (this.dragAgent && this.dropSpace !== w.id) { this.dropSpace = w.id; cx.notify(); }
         })
         .on_mouse_up("left", (_e, cx) => {
+          if (this.dragAgent || (this.pressed && this.pressed !== w.id)) { this.dropOn(w, cx); return; }
           const was = this.pressed;
           this.pressed = null;
           this.over = null;
@@ -975,7 +1415,7 @@ export default class Agents extends View {
           .when(Boolean(top) && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
           .child(div().text_size(11).text_color(t.dim).child(String(g.members.length))))
         // A new tab in this space (the tab bar is often hidden now).
-        .when(this.hoverHead === g.id, (el) => el.child(div().id(`new-${g.id}`).flex_none().p(3).rounded(4).text_color(t.dim)
+        .when(this.hoverHead === g.id, (el) => el.child(div().id(`new-${g.id}`).flex_none().size(22).flex().items_center().justify_center().rounded(4).text_color(t.foreground)
           .hover((s) => s.bg(t.raised).text_color(t.foreground))
           .tooltip(`New tab in ${w.name}`)
           .on_mouse_down("left", (_e, cx) => {
@@ -983,8 +1423,8 @@ export default class Agents extends View {
             run("space.select", { id: w.id });
             cx.timer.after(120, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }));
           })
-          .child(svg("mods/workspace-chrome/plus.svg").size(11))))
-        .when(g.members.length > 0, (el) => el.child(div().id(`fold-${g.id}`).flex_none().p(3).rounded(4).text_color(this.hoverHead === g.id ? t.foreground : t.dim)
+          .child(svg("icons/sb14-plus.svg").size(14))))
+        .when(g.members.length + (g.prs?.length ?? 0) > 0, (el) => el.child(div().id(`fold-${g.id}`).flex_none().size(22).flex().items_center().justify_center().rounded(4).text_color(this.hoverHead === g.id ? t.foreground : t.dim)
           .hover((s) => s.bg(t.raised).text_color(t.foreground))
           // On mouse down, so the header under it neither selects nor starts a drag.
           .on_mouse_down("left", (_e, cx) => {
@@ -993,7 +1433,7 @@ export default class Agents extends View {
             this.saveFolded();
             cx.notify();
           })
-          .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11))));
+          .child(svg(`icons/sb14-${open ? "chev-d" : "chev-r"}.svg`).size(14))));
     };
     // The rail: each space's letter, then its agents.
     const spaceLetter = (w) => h_flex()
@@ -1010,7 +1450,22 @@ export default class Agents extends View {
         .child([...w.name][0]?.toUpperCase() ?? "?"));
 
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
+    // Asleep: built like a space header (name, count, fold chevron), its rows quieter.
+    const asleepHeader = (g) => {
+      const open = !this.folded.has(g.id);
+      return h_flex().id(g.id).mt(8).mb(2).px(8).h(30).flex_none().gap(6).items_center().rounded(6).cursor_pointer()
+        .hover((x) => x.bg(t.hover))
+        .tooltip("Sessions idle for over a day with no PR · open one or Wake it to bring it back for a day")
+        .on_hover((on, cx) => { this.hoverHead = on ? g.id : this.hoverHead === g.id ? null : this.hoverHead; cx.notify(); })
+        .on_click((_e, cx) => { open ? this.folded.add(g.id) : this.folded.delete(g.id); this.saveFolded(); cx.notify(); })
+        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("ASLEEP"))
+        .child(div().text_size(11).text_color(t.dim).child(String(g.members.length)))
+        .child(div().flex_1())
+        .child(div().flex_none().size(22).flex().items_center().justify_center().rounded(4).text_color(this.hoverHead === g.id ? t.foreground : t.dim)
+          .child(svg(`icons/sb14-${open ? "chev-d" : "chev-r"}.svg`).size(14)));
+    };
     const header = (g) => {
+      if (g.asleep) return asleepHeader(g);
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
       return h_flex()
@@ -1044,49 +1499,66 @@ export default class Agents extends View {
       this.jumpToFocused = false;
       this.cur = -1;
     }
+    const markEls = [];
     const mark = (el, item) => {
       const idx = nav.push(item) - 1;
+      markEls[idx] = el;
       if (this.cur === -1 && item.kind === "agent" && item.a.focused) this.cur = idx;
       if (!keysHere || idx !== this.cur) return el;
-      return div().relative().child(el).child(div().absolute().left(0).right(0).top(item.kind === "group" ? 6 : 0).bottom(0).rounded(8).border_1().border_color(t.accent ?? t.foreground));
+      // The ring sits on the row itself: a header's top margin (8, none for the first) and
+      // bottom margin (2) are outside it, and its corners match the header's (6).
+      const head = item.kind === "group";
+      const topGap = head ? (item.g.first ? 0 : 8) : 0, bottomGap = head ? 2 : 0;
+      const ringed = div().relative().child(el).child(div().absolute().left(0).right(0).top(topGap).bottom(bottomGap).rounded(head ? 6 : 8).border_1().border_color(t.accent ?? t.foreground));
+      markEls[idx] = ringed;
+      return ringed;
     };
     const rows = collapsed
       ? groups.flatMap((g) => [...(g.space ? [spaceLetter(g.space)] : []), ...g.members.flatMap(withKids)])
       : groups.flatMap((g) => [
           mark(g.space ? spaceHeader(g) : header(g), { kind: "group", g }),
           ...(this.folded.has(g.id) ? [] : g.members.flatMap((a, i) => {
+            if (g.asleep) return [mark(sleeperRow(a, keysHere && nav.length === this.cur), { kind: "agent", a, g, name: custom.get(a.address) ?? label(a), subs: false, approved: false, asleep: true })];
+            const jn = joined.get(a.address);
+            if (jn) { const [w0, ...more] = workRow(a, jn); return [mark(w0, { kind: "agent", a, g, name: custom.get(a.address) ?? label(a), subs: false, approved: false }), ...more]; }
             const [first, ...subs] = withKids(a, i);
             const name = custom.get(a.address) ?? label(a);
             return [mark(first, { kind: "agent", a, g, name, subs: subs.length > 0 || this.tree(all, a.address).length > 0, approved: Boolean(prPaneOf(a)) && Object.entries(shared("review.mine") ?? {}).some(([k, v]) => v?.state === "APPROVED" && k.endsWith(`#${((a.tab_name ?? "").match(/#(\d+)/) ?? [])[1]}`)) }), ...subs];
           })),
+          ...(this.folded.has(g.id) ? [] : (g.prs ?? []).flatMap((p) => { const [r0, ...more] = prRow(p, g.space); return [mark(r0, { kind: "pr", pr: p.group?.at(-1) ?? p, g }), ...more]; })),
         ]);
     if (this.cur === -1) this.cur = 0;
     this.nav = nav;
+    // j/k keep the cursor's row in view: its place among the list's children.
+    this.cursorChild = rows.indexOf(markEls[this.cur]);
+    if (keysHere && this.cur !== this.scrolledTo) {
+      const childAt = this.cursorChild;
+      this.scrolledTo = this.cur;
+      if (childAt >= 0) cx.timer.after(0, () => this.listScroll.scroll_to_item(childAt));
+    }
     this.cur = Math.max(0, Math.min(this.cur, nav.length - 1));
 
     // The dashboards, one icon each, above the spaces: the one shown is marked, Review and
     // Tasks say how many wait. A click goes there (the Home space stays behind the scenes).
-    const ICON = { agents: "icons/my-agents-home-agents.svg", review: "mods/workspace-chrome/git-compare.svg", tasks: "icons/my-agents-home-tasks.svg",
-      worktrees: "mods/workspace-chrome/git-branch.svg", stats: "icons/my-agents-home-stats.svg", news: "icons/my-agents-home-news.svg" };
+    const ICON = { agents: "icons/sb18-agents.svg", review: "icons/sb18-compare.svg", tasks: "icons/sb18-tasks.svg",
+      worktrees: "icons/sb18-branch.svg", stats: "icons/sb18-stats.svg", news: "icons/sb18-news.svg" };
     const hs = homeSpace();
     const reviewN = (shared("review.feed")?.prs ?? []).length;
     const tasksC = shared("tasks.count");
     const homeRow = (vertical) => (vertical ? v_flex() : h_flex()).flex_none().gap(2).items_center()
-      .when(!vertical, (el) => el.px(10).pt(10).pb(4))
+      .when(!vertical, (el) => el.px(10).pt(10).pb(6))
       .when(vertical, (el) => el.pt(8).pb(4))
       .children(HOME.map(([id, name, mod]) => {
         const on = Boolean(hs?.active) && Boolean(homeTabOf(hs, mod)?.active);
-        const n = id === "review" ? reviewN : id === "tasks" ? (tasksC?.inProgress || 0) : 0;
-        return div().id(`hm-${id}`).relative().size(30).flex_none().flex().items_center().justify_center().rounded(7).cursor_pointer()
+        const n = id === "tasks" ? (tasksC?.inProgress || 0) : 0;
+        return div().id(`hm-${id}`).relative().h(32).when(vertical, (e) => e.w(32).flex_none()).when(!vertical, (e) => e.flex_1()).flex().items_center().justify_center().rounded(7).cursor_pointer()
           .when(on, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
           .tooltip(id === "review" ? `${name} · ${reviewN} waiting` : id === "tasks" && tasksC ? `${name} · ${tasksC.inProgress} in progress, ${tasksC.total} in all` : name)
           .on_click((_e, cx) => goHome(id, cx))
-          .child(svg(ICON[id] ?? "mods/workspace-chrome/square.svg").size(16).text_color(on ? t.foreground : t.muted))
-          // Review: a filled badge (it waits on you). Tasks: a quiet number in the corner.
-          .when(n > 0 && id === "review", (el) => el.child(div().absolute().top(1).right(0).min_w(14).h(14).px(3).rounded(7).bg(t.accent ?? t.ansi4)
-            .flex().items_center().justify_center().text_size(9).font_bold().text_color("#ffffff").child(String(n))))
-          .when(n > 0 && id !== "review", (el) => el.child(div().absolute().top(1).right(0).min_w(13).h(13).px(3).rounded(7).bg(alpha(t.working, "33"))
+          .child(svg(ICON[id] ?? "mods/workspace-chrome/square.svg").size(18).text_color(on ? t.foreground : t.muted))
+          // Only Tasks has a badge (quiet); Review's requests live in the Review section below.
+          .when(n > 0 && id === "tasks", (el) => el.child(div().absolute().top(1).right(0).min_w(13).h(13).px(3).rounded(7).bg(alpha(t.working, "33"))
             .flex().items_center().justify_center().text_size(9).font_semibold().text_color(t.working).child(String(n))));
       }));
 
@@ -1101,10 +1573,11 @@ export default class Agents extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .child(homeRow(collapsed))
-      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pt(4).pb(8).overflow_y_scrollbar().mode("always")
+      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pt(4).pb(8).gap(collapsed ? 0 : 3).overflow_y_scrollbar().mode("always").track_scroll(this.listScroll)
         // A drag let go outside a header ends there.
-        .on_mouse_up("left", (_e, cx) => { if (this.pressed !== null) { this.pressed = null; this.over = null; cx.notify(); } })
-        .children(rows))
+        .on_mouse_up("left", (_e, cx) => { if (this.pressed !== null || this.dragAgent) { this.pressed = null; this.over = null; this.dragAgent = null; this.dropSpace = null; cx.notify(); } })
+        // Each child measured (zz centres by these heights).
+        .children(collapsed ? rows : rows.map((r, i) => div().id(`agl-${i}`).w_full().flex_none().on_size_change((size) => { (this.rowH ??= [])[i] = size.height; }).child(r))))
       .when(collapsed, (el) =>
         el.child(
           h_flex()

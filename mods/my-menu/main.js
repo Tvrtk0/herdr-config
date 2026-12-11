@@ -25,6 +25,9 @@ async function checkout(folder, on) {
 function items(p, git) {
   p = p ?? {};
   const tg = p.target ?? {};
+  // A menu a mod brings its own entries to: [label, command, args]; "open-url" opens args.url,
+  // "act" hands args to the mod named in args.mod (shared "menu.act", then "<mod>.menuact").
+  if (p.tab === "items") return p.items ?? [];
   switch (p.tab) {
     case "pane": {
       // A kept sub-agent can go back under its parent, still running.
@@ -110,6 +113,8 @@ export default class Menu extends View {
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else if (it[1] === "move-tab") { setShared("tab.move", { ...it[2], at: Date.now() }); run("my-agents.movetab"); }
+    else if (it[1] === "open-url") exec("open", [it[2].url]).catch(() => {});
+    else if (it[1] === "act") { setShared("menu.act", { ...it[2], at: Date.now() }); run(`${it[2].mod}.menuact`); }
     else run(it[1], it[2]);
   }
 

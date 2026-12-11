@@ -928,6 +928,8 @@ export default class PrDiff extends View {
           if (r.code !== 0 || !got.id) throw new Error(`review: ${got.message ?? (r.stderr || "failed").trim().split("\n").pop()}`);
         }
         this.chosen.clear(); this.bodyInput.set_value("");
+        // The sidebar's Review list: this PR has had its review.
+        run("review-prs.refresh");
       } catch (e) {
         this.sendError = String(e?.message ?? e);
       }

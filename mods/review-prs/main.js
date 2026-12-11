@@ -1,10 +1,14 @@
-// Open PRs that ask for my review (gh search, review-requested:@me), grouped by repo.
-// A click opens the PR in the browser; the list refreshes every five minutes.
+// The one owner of GitHub PR data. It fetches the PRs that ask for your review and your own
+// open PRs (one GraphQL search per section), works out their stacks from each repo's head and
+// base branches, and publishes both in one shape: shared "review.feed" (requested) and
+// "review.own" (yours), each { at, error, loading, prs }. The Review dashboard, the sidebar,
+// the picker and my-agents only read those. It sits in both layouts and keeps running while
+// the sidebar is hidden.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 const alpha = (c, a) => (c.length === 9 ? c.slice(0, 7) : c) + a;
-import { exec, theme, layout, run, spaces, agents, shared, setShared, home, panes, focused, nextCommand, readTextFile, appHome, window } from "herdr";
+import { exec, theme, layout, run, spaces, agents, shared, setShared, home, panes, focused, nextCommand, readTextFile, appHome, window, openOverlay, closeOverlay, props } from "herdr";
 
 // One pane of a tab at a time: zoom the next pane (the agent after the PR, the PR
 // after the agent) and give it the keyboard. With no pane zoomed, the one not
@@ -37,6 +41,8 @@ const EVERY = 5 * 60 * 1000;
 const LOCAL = readTextFile(`${appHome()}/local.json`)
   .then((t) => { try { return JSON.parse(t ?? "{}") ?? {}; } catch { return {}; } })
   .catch(() => ({}));
+// Which review skill runs for a repo, and in which folder; from local.json.
+const REVIEWERS = { default: { dir: "~", skill: "/comment-pr-frontend" } };
 // Repos listed first, in this order; the rest follow by name. From local.json.
 const FIRST = [];
 // Repos that list only the PRs still needing a review, as on the Review Dashboard.
@@ -59,6 +65,79 @@ function age(iso, now) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
+// ---- GitHub data ------------------------------------------------------------------------
+
+const QUERY = `query($q:String!){search(query:$q,type:ISSUE,first:60){nodes{... on PullRequest{
+number title url isDraft createdAt updatedAt additions deletions changedFiles headRefName baseRefName
+author{__typename login} repository{nameWithOwner}
+latestReviews(first:30){nodes{author{login} state}}
+reviewThreads(first:100){nodes{isResolved comments(first:50){totalCount nodes{author{login}}}}}
+comments(first:100){nodes{author{__typename login}}}
+reviews(first:50){nodes{body author{__typename login}}}
+commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}`;
+
+// What is fetched: review requests, your own PRs, and per repo marked onlyNeedingReview in
+// local.json only its PRs that still need a review (review:required).
+const SECTIONS = [
+  { id: "waiting", q: "is:open is:pr review-requested:@me archived:false" },
+  { id: "mine", q: "is:open is:pr author:@me archived:false" },
+  // Your recently closed or merged PRs: only their branches are published, so a branch whose PR
+  // is done is not taken for one that still has none.
+  { id: "mineClosed", q: "is:closed is:pr author:@me archived:false sort:updated-desc" },
+];
+
+// Your GitHub login, to tell your comments from the others'.
+let ME = null;
+
+// One PR, the shape every reader gets.
+function shape(p) {
+  const reviews = p.latestReviews?.nodes ?? [];
+  const threads = p.reviewThreads?.nodes ?? [];
+  const human = (a) => a?.__typename !== "Bot";
+  const created = p.createdAt, updated = p.updatedAt, repo = p.repository.nameWithOwner;
+  return {
+    repo, repository: { nameWithOwner: repo },
+    number: p.number, title: p.title, url: p.url, draft: p.isDraft,
+    author: p.author?.login ?? "ghost", authorIsBot: p.author?.__typename === "Bot",
+    headRefName: p.headRefName, baseRefName: p.baseRefName, branch: p.headRefName,
+    created, updated, createdAt: created, updatedAt: updated,
+    add: p.additions, del: p.deletions, files: p.changedFiles,
+    approvals: reviews.filter((r) => r.state === "APPROVED").length,
+    changes: reviews.filter((r) => r.state === "CHANGES_REQUESTED").length,
+    threads: threads.length,
+    openThreads: threads.filter((t) => !t.isResolved).length,
+    // Every comment a person left: on lines (replies too), in the conversation, as review text.
+    comments: threads.reduce((n, t) => n + (t.comments?.totalCount ?? 0), 0)
+      + (p.comments?.nodes ?? []).filter((c) => human(c.author)).length
+      + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && human(r.author)).length,
+    mineComments: !ME ? 0 : threads.reduce((n, t) => n + (t.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length, 0)
+      + (p.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length
+      + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && r.author?.login === ME).length,
+    ci: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+    stack: null,
+  };
+}
+
+// A PR's stack among its repo's open PRs (head and base branches): the chain from the PR on
+// a branch no other PR has, down to the last one built on it. Null when it stands alone.
+function stackOf(pr, all) {
+  if (!all?.length) return null;
+  const byHead = new Map(all.map((p) => [p.headRefName, p]));
+  const me = all.find((p) => p.number === pr.number);
+  if (!me) return null;
+  let root = me;
+  for (let i = 0; i < 40 && byHead.has(root.baseRefName); i++) root = byHead.get(root.baseRefName);
+  const chain = [root];
+  for (let i = 0; i < 40; i++) {
+    const kid = all.find((p) => p.baseRefName === chain.at(-1).headRefName);
+    if (!kid) break;
+    chain.push(kid);
+  }
+  if (chain.length < 2) return null;
+  const at = chain.findIndex((p) => p.number === pr.number);
+  return { root: `${pr.repo}#${chain[0].number}`, at, of: chain.length, base: root.baseRefName, chain: chain.map((p) => ({ number: p.number, title: p.title })) };
+}
+
 const rankRepo = (r) => {
   const i = FIRST.indexOf(r);
   return i === -1 ? FIRST.length : i;
@@ -66,75 +145,121 @@ const rankRepo = (r) => {
 
 export default class ReviewPrs extends View {
   init(_props, cx) {
+    // The +N menu copy only draws its list.
+    if (props()?.moreRepos) return;
+    this.handle = cx.focus_handle();
+    this.cur = 0;
     // keys.json binds cmd-ctrl-a to "review-prs.swap"; this panel is always shown, so it can
     // switch the shown tab between its PR and its agent from either pane.
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         if (c === "swap") { const f = focused(); if (f) swapZoom(f.tab); }
+        // The dashboard's Refresh, and anyone else's.
+        if (c === "refresh") this.refresh(cx);
+        // A right-click menu's choice.
+        if (c === "menuact") {
+          const m = shared("menu.act");
+          if (m?.mod === "review-prs" && Date.now() - (m.at ?? 0) < 5000) {
+            setShared("menu.act", null);
+            if (m.do === "open") this.diff(m.pr);
+            if (m.do === "review") this.reviewRow?.(m.pr, cx);
+            if (m.do === "agent") this.showAgent?.(m.pr);
+            if (m.do === "close") { const a = this.agentOfRow?.(m.pr); if (a) this.closeAgent(a, `${m.pr.repo}#${m.pr.number}`, cx); }
+          }
+        }
+        // ⌥[ / ⌥]: the Review repo tabs.
+        if (c === "tab:prev" || c === "tab:next") this.stepTab(c.endsWith("next") ? 1 : -1, cx);
+        // cmd-shift-r, or Tab from the sidebar's list: the keys to this section and back.
+        if (c === "focus") { if (this.handle?.is_focused?.()) this.giveBack(cx); else { this.prevPane = focused()?.pane ?? this.prevPane; this.handle?.focus(); } }
         // The picker's Review scope: open the PR it put in shared "review.open".
         if (c === "open") { const pr = shared("review.open"); if (pr?.repository) this.diff(pr); }
         cx.notify();
       }
     });
-    this.prs = JSON.parse(localStorage.getItem("prs") ?? "[]");
-    this.error = null;
-    this.loading = false;
+    // What was published last (it outlives restarts): shown at once, with its age, until the
+    // first fetch lands.
+    this.prs = shared("review.feed")?.prs ?? [];
     this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]"));
     // Icons live where Herdr looks for them; a new file in the linked mod is not seen until restart.
     for (const n of ["home", "refresh"]) exec("cp", ["-n", `${appHome()}/mods/review-prs/${n}.svg`, `${appHome()}/icons/review-prs-${n}.svg`]).catch(() => {});
     cx.timer.every(EVERY, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
+    // Draft counts of the review agents (review-drafts' files), and the section's size.
+    this.drafts = {};
+    cx.timer.every(8000, (cx) => { if (window()?.visible !== false) this.loadDrafts(cx); });
+    this.loadDrafts(cx);
+    try { this.share = Number(localStorage.getItem("share")) || 0.44; } catch { this.share = 0.44; }
+    try { this.repoTab = localStorage.getItem("repoTab") || null; } catch {}
+    try { this.order = JSON.parse(localStorage.getItem("repoOrder") ?? "[]"); } catch { this.order = []; }
     cx.spawn(async (cx) => {
       const local = await LOCAL;
       const repos = local.reviewRepos ?? [];
+      Object.assign(REVIEWERS, local.reviewers ?? {});
+      if (local.defaultReviewer) REVIEWERS.default = local.defaultReviewer;
       FIRST.splice(0, FIRST.length, ...repos.map((r) => r.repo));
       ONLY_NEEDING.splice(0, ONLY_NEEDING.length, ...repos.filter((r) => r.onlyNeedingReview).map((r) => r.repo));
+      for (const repo of ONLY_NEEDING) {
+        if (!SECTIONS.some((x) => x.id === `only:${repo}`)) SECTIONS.push({ id: `only:${repo}`, q: `repo:${repo} is:pr is:open review-requested:@me review:required archived:false` });
+      }
+      if (!ME) {
+        const r = await exec("gh", ["api", "user", "--jq", ".login"]).catch(() => null);
+        if (r?.code === 0) ME = r.stdout.trim() || null;
+      }
       this.refresh(cx);
     });
   }
 
+  // Both lists' state, published together: loading and error for every reader.
+  publish(patch) {
+    const feed = shared("review.feed") ?? {}, own = shared("review.own") ?? {};
+    setShared("review.feed", { ...feed, ...patch.common, ...(patch.feed ?? {}) });
+    setShared("review.own", { ...own, ...patch.common, ...(patch.own ?? {}) });
+  }
+
+  // One fetch in flight at a time; a gh that does not answer in 30 s gives up and says so.
   refresh(cx) {
-    // A search that never answers (gh hung, a reload mid-call) must not leave the spinner on
-    // for good: after 40 s the next refresh starts over, and each run gives up after 30 s.
-    // The dashboard's list, when it is fresh: the same PRs, no second fetch, the same count.
-    const feed = shared("review.feed");
-    if (feed?.prs && Date.now() - feed.at < 6 * 60000) {
-      this.prs = feed.prs;
-      this.error = null;
-      setShared("review.prs", feed.prs);
-      cx.notify();
-      return;
-    }
-    if (this.loading && Date.now() - (this.loadingAt ?? 0) < 40000) return;
-    this.loading = true;
-    this.loadingAt = Date.now();
+    if (this.inFlight && Date.now() - this.inFlight < 30000) return;
     const run = (this.runId = (this.runId ?? 0) + 1);
-    cx.notify();
-    cx.timer.after(30000, (cx) => { if (this.runId === run && this.loading) { this.loading = false; this.error = "GitHub did not answer in 30 s"; cx.notify(); } });
+    this.inFlight = Date.now();
+    this.publish({ common: { loading: true } });
+    cx.timer.after(30000, () => {
+      if (this.runId !== run || !this.inFlight) return;
+      this.inFlight = 0;
+      this.publish({ common: { loading: false, error: "GitHub did not answer in 30 s" } });
+    });
     cx.spawn(async (cx) => {
       try {
-        // Some repos: only PRs that still need a review, as on the Review Dashboard.
-        const search = (extra) => exec("gh", [
-          "search", "prs",
-          "--review-requested=@me", "--state=open", "--draft=false", ...extra,
-          "--json", "number,title,repository,author,url,updatedAt",
-          "--limit", "60",
-        ]);
-        const [r, ...only] = await Promise.all([search([]), ...ONLY_NEEDING.map((repo) => search([`--repo=${repo}`, "--review=required"]))]);
-        for (const x of [r, ...only]) if (x.code !== 0) throw new Error(x.stderr.trim() || `gh exited ${x.code}`);
-        this.prs = [
-          ...JSON.parse(r.stdout).filter((pr) => !ONLY_NEEDING.includes(pr.repository.nameWithOwner)),
-          ...only.flatMap((x) => JSON.parse(x.stdout)),
-        ];
-        this.error = null;
-        localStorage.setItem("prs", JSON.stringify(this.prs));
-        // The picker's Review scope lists these.
-        setShared("review.prs", this.prs.map(({ number, title, repository, author, url, updatedAt }) => ({ number, title, repository, author, url, updatedAt })));
+        const results = await Promise.all(SECTIONS.map((x) => exec("gh", ["api", "graphql", "-f", `q=${x.q}`, "-f", `query=${QUERY}`])));
+        const data = {};
+        SECTIONS.forEach((x, i) => {
+          const r = results[i];
+          if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n").pop() || `gh exited ${r.code}`);
+          data[x.id] = (JSON.parse(r.stdout)?.data?.search?.nodes ?? []).filter((p) => p.number).map(shape);
+        });
+        // Requested: every request, but a repo marked onlyNeedingReview from its own search.
+        const only = new Set(ONLY_NEEDING);
+        const requested = [...(data.waiting ?? []).filter((p) => !only.has(p.repo)),
+          ...SECTIONS.filter((x) => x.id.startsWith("only:")).flatMap((x) => data[x.id] ?? [])];
+        const own = data.mine ?? [];
+        // Stacks: each repo's open PRs, head and base, one cheap list per repo.
+        const repos = [...new Set([...requested, ...own].map((p) => p.repo))];
+        const lists = await Promise.all(repos.map((r) => exec("gh", ["pr", "list", "--repo", r, "--state", "open", "--limit", "200", "--json", "number,headRefName,baseRefName,title"])));
+        const byRepo = {};
+        repos.forEach((r, i) => { try { byRepo[r] = lists[i].code === 0 ? JSON.parse(lists[i].stdout || "[]") : []; } catch { byRepo[r] = []; } });
+        for (const p of [...requested, ...own]) p.stack = stackOf(p, byRepo[p.repo]);
+        // Oldest request first (what has waited longest), known repos in local.json's order.
+        requested.sort((a, b) => rankRepo(a.repo) - rankRepo(b.repo) || Date.parse(a.created) - Date.parse(b.created));
+        own.sort((a, b) => Date.parse(b.created) - Date.parse(a.created));
+        if (this.runId !== run) return;
+        const at = Date.now();
+        this.publish({ common: { at, error: null, loading: false }, feed: { prs: requested }, own: { prs: own, closedBranches: (data.mineClosed ?? []).map((p) => `${p.repo}:${p.headRefName}`) } });
+        // The picker's Review scope: the ready requests.
+        setShared("review.prs", requested.filter((p) => !p.draft).map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, author: p.author, repository: p.repository })));
+        this.prs = requested;
       } catch (e) {
-        if (this.runId === run) this.error = String(e?.message ?? e);
+        if (this.runId === run) this.publish({ common: { loading: false, error: String(e?.message ?? e) } });
       }
-      if (this.runId !== run) return;
-      this.loading = false;
+      if (this.runId === run) this.inFlight = 0;
       cx.notify();
     });
   }
@@ -208,22 +333,183 @@ export default class ReviewPrs extends View {
     cx.notify();
   }
 
-  // The block hugs its rows from the bottom of the sidebar, up to a third of the sidebar's
-  // lists (the window less the brand bar and the footer); past that the list scrolls.
-  // Agents, above, takes whatever is left.
+  // The section's height: a share of the sidebar's lists (44% to start, min 90). A drag on the
+  // edge between the lists and this block (Herdr's own) is kept as the new share.
   fit() {
-    if (this.contentH == null) return;
+    const lists = find(layout(), "sidebar-lists");
+    const block = find(layout(), "review");
     const vh = globalThis.window?.viewport_size?.()?.height ?? 900;
-    const cap = Math.floor((vh - 46 - 69) / 3);
-    const extra = (this.error ? 22 : 0) + (!this.error && !this.loading && (this.todoN ?? this.prs.length) === 0 ? 20 : 0);
-    const want = Math.max(90, Math.min(cap, Math.ceil(41 + extra + this.contentH + 8 + 1)));
-    if (Math.abs(want - (this.fitted ?? 0)) < 2) return;
+    const total = Math.max(200, vh - 46);
+    const now = block?.size?.px;
+    // Not what this set: the person dragged it.
+    if (now && this.fitted && Math.abs(now - this.fitted) > 2) {
+      this.share = Math.min(0.85, Math.max(0.1, now / total));
+      try { localStorage.setItem("share", String(this.share)); } catch {}
+      this.fitted = now;
+      return;
+    }
+    void lists;
+    const want = Math.max(90, Math.round(total * this.share));
+    if (Math.abs(want - (now ?? 0)) < 2 && this.fitted) return;
     this.fitted = want;
     run("layout.resize", { id: "review", px: want });
   }
 
+  // Drafts each review agent has written (review-drafts' JSON), by "owner/repo#n".
+  loadDrafts(cx) {
+    const recs = shared(AGENTS_KEY) ?? {};
+    cx.spawn(async (cx) => {
+      const next = {};
+      for (const k of Object.keys(recs)) {
+        const m = k.match(/^([^/]+)\/([^#]+)#(\d+)$/);
+        if (!m) continue;
+        const txt = await readTextFile(`${home()}/.claude/state/review/${m[1]}-${m[2]}-${m[3]}.json`).catch(() => null);
+        try { next[k] = JSON.parse(txt ?? "{}").drafts?.length ?? 0; } catch { next[k] = 0; }
+      }
+      const counted = shared("review.draftCount") ?? {};
+      for (const [k, n] of Object.entries(counted)) if (!next[k]) next[k] = n;
+      if (JSON.stringify(next) !== JSON.stringify(this.drafts)) { this.drafts = next; cx.notify(); }
+    });
+  }
+
+  // The review agent's state, as a chip's copy and colour; null for none.
+  chipOf(pr, a, t, posted) {
+    if (posted) return { posted: true };
+    if (!a) return null;
+    const n = this.drafts[`${pr.repo}#${pr.number}`] ?? 0;
+    if (a.status === "blocked") return { text: "needs you", color: t.blocked };
+    if (a.status === "working") return { text: "reviewing", color: t.working, spin: true };
+    return { text: n > 0 ? `${n} draft${n === 1 ? "" : "s"}` : "ready", color: t.done ?? t.accent };
+  }
+
+  // The crab of a review agent (my-agents' art and colours).
+  crab(t, a) {
+    const W = 22, H = 18;
+    const layer = (name) => svg(`icons/my-agents-crab-${name}.svg`).absolute().left(0).top(0).w(W).h(H);
+    const box = () => div().relative().w(W).h(H).flex_none();
+    if (a.status === "working") return box().text_color("#d97757").child(layer("work-a").loop("top", { from: 0, to: -1.5, period: 500 }));
+    if (a.status === "done") return box().text_color(t.ansi2 ?? t.done).child(layer("cheer"));
+    if (a.status === "blocked") return box().text_color(t.blocked)
+      .child(layer("wave"))
+      .child(layer("arm-up").loop("opacity", { from: 1, to: 0, period: 700, easing: "linear" }))
+      .child(layer("arm-out").loop("opacity", { from: 0, to: 1, period: 700, easing: "linear" }));
+    return box().text_color(t.dim).child(layer("nap").opacity(0.75));
+  }
+
+  // Starts the review agent for a PR, in its tab of the review space, out of sight.
+  startReview(pr, cx) {
+    const key = `${pr.repo}#${pr.number}`;
+    if (this.starting === key) return;
+    this.starting = key;
+    const here = focused();
+    const stay = () => {
+      const f = focused();
+      if (here?.space && f?.space !== here.space) run("space.select", { id: here.space });
+      if (here?.tab && f?.tab !== here.tab) run("tab.select", { id: here.tab });
+    };
+    this.diff(pr);
+    cx.timer.after(0, stay);
+    const attempt = (n, cx) => {
+      const space = spaces().find((x) => x.name.toLowerCase() === REVIEW_SPACE);
+      const tab = space?.tabs.find((tb) => tb.name === `#${pr.number}`);
+      const pane = tab && panes().find((p) => p.tab === tab.id && p.mod === "pr-diff");
+      if (!pane) { if (n < 20) cx.timer.after(150, (cx) => attempt(n + 1, cx)); else this.starting = null; return; }
+      const { dir, skill } = REVIEWERS[pr.repo] ?? REVIEWERS.default;
+      const q = (x) => `'${String(x).replace(/'/g, `'\\''`)}'`;
+      setShared(AGENTS_KEY, { ...(shared(AGENTS_KEY) ?? {}), [key]: { tab: tab.id, at: Date.now() } });
+      run("pane.split", { direction: "right", pane: pane.pane, argv: ["/bin/zsh", "-lc", `cd ${dir} && exec claude ${q(`${skill} ${pr.url}`)}`] });
+      cx.timer.after(120, () => { run("pane.zoom", { pane: pane.pane }); stay(); });
+      cx.timer.after(250, () => { stay(); if (here?.pane) run("pane.focus", { pane: here.pane }); this.starting = null; });
+    };
+    cx.timer.after(150, (cx) => attempt(0, cx));
+  }
+
+  // A finished review: its Claude ends and its tab goes (as my-agents' Close does).
+  closeAgent(a, key, cx) {
+    run("terminal.kill", { terminal: a.address });
+    cx.timer.after(400, () => {
+      if (spaces().some((sp) => sp.tabs.some((tb) => tb.id === a.tab))) run("tab.close", { id: a.tab });
+      const recs = { ...(shared(AGENTS_KEY) ?? {}) };
+      delete recs[key];
+      setShared(AGENTS_KEY, recs);
+      // GitHub drops the request once you have reviewed: fetch so the list agrees.
+      this.refresh(cx);
+    });
+  }
+
+  giveBack(cx) {
+    if (this.prevPane) run("pane.focus", { pane: this.prevPane });
+    else run("my-agents.focus");
+    // The row's ring is drawn while this has the keys: redraw once they have left.
+    cx?.timer.after(60, (cx) => cx.notify());
+    cx?.timer.after(250, (cx) => cx.notify());
+  }
+
+  // The section by keyboard: j/k a row, enter opens it (or starts its review), backspace closes
+  // a posted review's agent, h/l or [ ] the repo tabs, r refresh, esc back.
+  onKey(e, cx) {
+    const m = e.modifiers ?? {};
+    if (m.platform || m.control) return;
+    const key = e.key === "enter" ? "enter" : e.key === "escape" ? "escape" : e.key === "backspace" ? "backspace" : e.key === "tab" ? "tab" : e.key_char ?? e.key;
+    const rows = this.rowsNow ?? [];
+    const pr = rows[Math.min(this.cur, rows.length - 1)];
+    const act = {
+      j: () => { this.cur = Math.min(rows.length - 1, this.cur + 1); },
+      k: () => { this.cur = Math.max(0, this.cur - 1); },
+      h: () => this.stepTab(-1, cx), l: () => this.stepTab(1, cx), "[": () => this.stepTab(-1, cx), "]": () => this.stepTab(1, cx),
+      enter: () => pr && this.openRow(pr),
+      r: () => pr && this.reviewRow(pr, cx),
+      a: () => pr && this.showAgent(pr),
+      backspace: () => { if (pr?.posted) { const a = this.agentOfRow(pr); if (a) this.closeAgent(a, `${pr.repo}#${pr.number}`, cx); } },
+      o: () => pr && exec("open", [pr.url]).catch(() => {}),
+      R: () => this.refresh(cx),
+      escape: () => this.giveBack(cx), q: () => this.giveBack(cx),
+      tab: () => { run("my-agents.focus"); cx.timer.after(60, (cx) => cx.notify()); cx.timer.after(250, (cx) => cx.notify()); },
+    }[key];
+    if (!act) return;
+    cx.stop_propagation();
+    act();
+    cx.notify();
+  }
+
+  stepTab(d, cx) {
+    const tabs = this.tabsNow ?? [];
+    if (!tabs.length) return;
+    const i = Math.max(0, tabs.indexOf(this.repoTab));
+    this.pickRepo(tabs[(i + d + tabs.length) % tabs.length], cx);
+  }
+
+  pickRepo(repo, cx) {
+    this.repoTab = repo;
+    try { localStorage.setItem("repoTab", repo); } catch {}
+    cx.notify();
+  }
+
   render(cx) {
     const t = theme();
+    // The +N menu (this mod in a popup): the repos that did not fit the strip.
+    if (props()?.moreRepos) {
+      return v_flex().id("rv-menu").w_full().p(4).bg(t.popover).children(props().moreRepos.map((m) => h_flex().id(`rv-m-${m.repo}`).h(26).px(6).gap(6).items_center().rounded(5)
+        .text_size(11.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.foreground))
+        .on_click(() => { setShared("review.pickRepo", { repo: m.repo, at: Date.now() }); closeOverlay(props().overlay); })
+        .child(div().flex_1().min_w(0).truncate().child(m.repo.split("/")[1]))
+        .when(Boolean(m.dot), (e) => e.child(div().size(6).rounded(3).bg(m.dot === "blocked" ? t.blocked : (t.done ?? t.accent))))
+        .child(div().text_size(11).text_color(t.dim).child(String(m.n)))));
+    }
+    // A repo chosen in the +N menu: it takes the strip's last slot and is selected.
+    const pick = shared("review.pickRepo");
+    if (pick?.at && pick.at !== this.pickAt) {
+      this.pickAt = pick.at;
+      this.order = [pick.repo, ...(this.order ?? []).filter((r) => r !== pick.repo)];
+      try { localStorage.setItem("repoOrder", JSON.stringify(this.order)); } catch {}
+      this.repoTab = pick.repo;
+      try { localStorage.setItem("repoTab", pick.repo); } catch {}
+    }
+    // Drawn from what was published (this copy's own fetch, or the last one kept).
+    const feedS = shared("review.feed") ?? {};
+    this.prs = (feedS.prs ?? []).filter((p) => !p.draft);
+    this.loading = Boolean(feedS.loading);
+    this.error = feedS.error ?? null;
     // A window resize changes the cap: refit after this frame.
     const vh = globalThis.window?.viewport_size?.()?.height;
     if (vh && vh !== this.lastVh) { this.lastVh = vh; cx.timer.after(0, () => this.fit()); }
@@ -237,288 +523,229 @@ export default class ReviewPrs extends View {
     }
     const now = Date.now();
 
-    // Only what is still to do: a PR whose review agent is open is already being handled.
-    const todo = this.prs.filter((pr) => !this.agentFor(pr));
-    this.todoN = todo.length;
-    const groups = new Map();
-    for (const pr of todo) {
-      const repo = pr.repository.nameWithOwner;
-      if (!groups.has(repo)) groups.set(repo, []);
-      groups.get(repo).push(pr);
+    // Every requested PR is a row; its agent (if any) fills the slot. Agents whose PR is no
+    // longer requested stay as "posted" rows until closed.
+    const recs = shared(AGENTS_KEY) ?? {};
+    const requested = this.prs;
+    // Posted: the PR left the requests, or your review on it (the PR view publishes it in
+    // "review.mine") came after its agent started; that shows at once, before the next fetch.
+    const mineRev = shared("review.mine") ?? {};
+    const postedNow = (k) => {
+      const mr = mineRev[k], rec = recs[k];
+      return Boolean(mr?.state && rec?.at && Date.parse(mr.at) >= rec.at - 60000);
+    };
+    // Reviewed and its agent closed: gone from the list until the PR changes again (a new push
+    // or a new request makes it newer than your review), even before the next fetch drops it.
+    const reviewedDone = (p) => {
+      const k = `${p.repo}#${p.number}`, mr = mineRev[k];
+      return !recs[k] && Boolean(mr?.state) && Date.parse(mr.at) >= Date.parse(p.updated) - 120000;
+    };
+    const reqKeys = new Set(requested.filter((p) => !postedNow(`${p.repo}#${p.number}`) && !reviewedDone(p)).map((p) => `${p.repo}#${p.number}`));
+    const requestedLive = requested.filter((p) => reqKeys.has(`${p.repo}#${p.number}`));
+    // Titles of the PRs seen here, kept for posted rows (the PR left the feed, its tab is open).
+    this.titles ??= (() => { try { return JSON.parse(localStorage.getItem("titles") ?? "{}"); } catch { return {}; } })();
+    let titlesChanged = false;
+    for (const p of requested) { const k = `${p.repo}#${p.number}`; if (this.titles[k]?.title !== p.title) { this.titles[k] = { title: p.title, author: p.author, stack: p.stack ?? null }; titlesChanged = true; } }
+    for (const k of Object.keys(this.titles)) if (!recs[k] && !requested.some((p) => `${p.repo}#${p.number}` === k)) { delete this.titles[k]; titlesChanged = true; }
+    if (titlesChanged) { try { localStorage.setItem("titles", JSON.stringify(this.titles)); } catch {} }
+    const posted = [];
+    for (const [k, rec] of Object.entries(recs)) {
+      if (reqKeys.has(k)) continue;
+      const a = agents().find((x) => x.tab === rec.tab);
+      if (!a) continue;
+      const m = k.match(/^(.+)#(\d+)$/);
+      if (!m) continue;
+      const tab = spaces().flatMap((x) => x.tabs).find((tb) => tb.id === rec.tab);
+      const known = this.titles[k];
+      posted.push({ repo: m[1], repository: { nameWithOwner: m[1] }, number: Number(m[2]), title: known?.title ?? tab?.name ?? `#${m[2]}`, url: `https://github.com/${m[1]}/pull/${m[2]}`, updated: new Date(rec.at).toISOString(), posted: true, author: known?.author ?? "" });
     }
-    const repos = [...groups.keys()].sort((a, b) => rankRepo(a) - rankRepo(b) || a.localeCompare(b));
-    for (const list of groups.values()) list.sort((a, b) => b.number - a.number);
+    const all = [...requestedLive, ...posted];
+    const agentOf = (pr) => (pr.posted ? agents().find((x) => x.tab === recs[`${pr.repo}#${pr.number}`]?.tab) : this.agentFor(pr)) ?? null;
+    this.agentOfRow = agentOf;
+    // Enter / click: the PR's view, always. r starts its review agent (none yet); a shows the
+    // agent of one that has it.
+    this.openRow = (pr) => this.diff(pr);
+    this.reviewRow = (pr, cx) => { if (!agentOf(pr) && !pr.posted) this.startReview(pr, cx); };
+    this.showAgent = (pr) => {
+      const a = agentOf(pr);
+      if (!a) return;
+      const sp = spaces().find((x) => x.tabs.some((tb) => tb.id === a.tab));
+      if (sp) run("space.select", { id: sp.id });
+      run("tab.select", { id: a.tab });
+      run("pane.focus", { pane: a.pane });
+      const ps = panes().filter((q) => q.tab === a.tab);
+      const zoomed = ps.find((q) => q.zoomed);
+      if (zoomed && zoomed.pane !== a.pane) { run("pane.zoom", { pane: zoomed.pane }); run("pane.zoom", { pane: a.pane }); }
+    };
+    const urgency = (pr) => {
+      if (pr.posted) return 1;
+      const a = agentOf(pr);
+      if (!a) return 0;
+      return a.status === "blocked" ? 5 : a.status === "working" ? 4 : 3;
+    };
 
     if (narrow()) {
-      return v_flex()
-        .size_full()
-        .bg(t.chrome)
-        .border_t(1)
-        .border_color(t.border)
-        .items_center()
-        .pt(10)
-        .child(
-          v_flex()
-            .id("rp-count")
-            .items_center()
-            .gap(3)
-            .px(6)
-            .py(5)
-            .rounded(6)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover))
-            .tooltip(`${todo.length} PRs waiting for your review`)
-            .on_click(() => run("my-agents.home:review"))
-            .child(svg("mods/workspace-chrome/git-compare.svg").size(15).text_color(todo.length ? t.muted : t.dim))
-            .child(div().text_size(11.5).font_semibold().text_color(todo.length ? t.foreground : t.dim).child(String(todo.length))),
-        );
-    }
-
-    // A repo: its name and how many wait; the full list is the dashboard's.
-    const header = (repo) =>
-      h_flex()
-        .id(`rp-g-${repo}`)
-        .px(8)
-        .pt(8)
-        .h(30)
-        .flex_none()
-        .gap(6)
-        .items_center()
-        .text_size(11)
-        .font_medium()
-        .text_color(t.dim)
-        .cursor_pointer()
-        .hover((s) => s.text_color(t.foreground))
-        .tooltip("All of them on the Review Dashboard")
-        .on_click(() => this.home())
-        .child(div().truncate().child(repo.split("/")[1]))
-        .child(div().flex_1())
-        .child(div().px(6).rounded(8).bg(t.raised).text_color(t.foreground).child(String(groups.get(repo).length)));
-
-    const row = (pr) =>
-      v_flex()
-        .id(`rp-${pr.url}`)
-        .px(8)
-        .py(5)
-        .flex_none()
-        .rounded(8)
-        .gap(1)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .tooltip(pr.title)
-        .on_hover((on, cx) => {
-          if (on) this.hovered = pr.url;
-          else if (this.hovered === pr.url) this.hovered = null;
-          cx.notify();
-        })
-        .on_click(() => this.diff(pr))
-        .child(
-          h_flex()
-            .gap(6)
-            .items_center()
-            .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
-            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(pr.title))
-            .when(Boolean(this.agentFor(pr)), (el) => el.child(this.agentBadge(this.agentFor(pr), t)))
-            .when(this.hovered === pr.url, (el) =>
-              el.child(
-                div()
-                  .id(`rp-gh-${pr.url}`)
-                  .flex_none()
-                  .px(3)
-                  .rounded(4)
-                  .text_color(t.dim)
-                  .hover((s) => s.bg(t.raised).text_color(t.foreground))
-                  .tooltip("Open on GitHub")
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.open(pr.url);
-                  })
-                  .child("↗"),
-              ),
-            ),
-        )
-        .child(
-          div()
-            .text_size(11)
-            .text_color(t.dim)
-            .truncate()
-            .child(`${pr.author?.is_bot ? "bot" : pr.author?.login ?? "?"} · ${age(pr.updatedAt, now)}`),
-        );
-
-    // The newest a person opened; a bot's bump only when nothing else waits (it still counts).
-    const bot = (pr) => pr.author?.is_bot || /\[bot\]$|^(dependabot|renovate|app\/)/.test(pr.author?.login ?? "");
-    const lead = (list) => list.find((pr) => !bot(pr)) ?? list[0];
-    // One card a repo: name and count on top, its newest PR on a single line under it.
-    const short = (title) => title.replace(/^(\s*\[[^\]]*\]\s*)+/, "");
-    const card = (repo) => {
-      const list = groups.get(repo);
-      const pr = lead(list);
-      return v_flex()
-        .id(`rp-c-${repo}`)
-        .flex_none()
-        .cursor_pointer()
-        .hover((s) => s.border_color(t.muted))
-        .tooltip(`${pr.title}\n${pr.author?.login ?? "?"} · ${age(pr.updatedAt, now)}`)
-        .on_click(() => this.diff(pr))
-        .px(10)
-        .py(7)
-        .gap(3)
-        .rounded(8)
-        .bg(t.hover)
-        .border(1)
-        .border_color(t.border)
-        .child(
-          h_flex()
-            .id(`rp-g-${repo}`)
-            .gap(6)
-            .items_center()
-            .text_size(11)
-            .text_color(t.dim)
-            .child(div().flex_1().min_w(0).truncate().font_medium().child(repo.split("/")[1]))
-            .child(div().font_semibold().text_color(t.foreground).child(String(list.length)))
-            .child(div().text_color(t.dim).child(list.length === 1 ? "PR" : "PRs")),
-        )
-        .child(
-          h_flex()
-            .id(`rp-${pr.url}`)
-            .gap(6)
-            .items_center()
-            .text_size(12)
-            .text_color(t.foreground)
-            .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
-            .child(div().flex_1().min_w(0).truncate().child(short(pr.title)))
-            .child(div().flex_none().text_size(10.5).text_color(t.dim).child(age(pr.updatedAt, now))),
-        );
-    };
-    // Your own open PRs (the dashboard's list), the newest opened first: one line each with what it waits on.
-    // A stack keeps together, in its own order (from the PR on the base branch down), where
-    // its newest member would stand.
-    const byNew = [...(shared("review.own")?.prs ?? [])].sort((a, b) => Date.parse(b.createdAt ?? b.updatedAt) - Date.parse(a.createdAt ?? a.updatedAt));
-    const own = [];
-    for (const p of byNew) {
-      if (own.includes(p)) continue;
-      if (!p.stack) { own.push(p); continue; }
-      own.push(...byNew.filter((q) => q.stack?.root === p.stack.root).sort((a, b) => a.stack.at - b.stack.at));
-    }
-    const ciColor = { SUCCESS: t.ansi2, FAILURE: t.ansi1, ERROR: t.ansi1, PENDING: t.working, EXPECTED: t.working };
-    const ownRow = (pr) => h_flex()
-      .id(`rp-own-${pr.url}`)
-      .h(26)
-      .px(8)
-      .gap(7)
-      .flex_none()
-      .items_center()
-      .rounded(6)
-      .text_size(12)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .tooltip(`${pr.title}\n${pr.repository.nameWithOwner} · ${pr.ci ? `checks ${pr.ci.toLowerCase()}` : "no checks"}`)
-      .on_click(() => this.diff(pr))
-      // Its checks: one small dot. A stack's dots sit on a quiet line that joins them, in the
-      // colour of the list's own lines, so only the dots carry colour.
-      .child((() => {
-        const i = own.indexOf(pr), prev = own[i - 1], next = own[i + 1];
-        const same = (q) => Boolean(pr.stack) && q?.stack?.root === pr.stack.root;
-        const line = alpha(t.foreground, "33");
-        return v_flex().flex_none().w(8).h(26).items_center()
-          .when(Boolean(pr.stack), (e) => e.tooltip(`Stack ${pr.stack.at + 1}/${pr.stack.of} on ${pr.stack.base}`))
-          .child(div().w(2).flex_1().bg(same(prev) ? line : "#00000000"))
-          .child(div().size(6).flex_none().rounded(3).bg(ciColor[pr.ci] ?? t.dim))
-          .child(div().w(2).flex_1().bg(same(next) ? line : "#00000000"));
-      })())
-      .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
-      .child(div().flex_1().min_w(0).truncate().text_color(pr.draft ? t.muted : t.foreground).child(short(pr.title)))
-      .when(Boolean(pr.draft), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("draft")))
-      .when(pr.changes > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi1).tooltip("Changes requested").child("±")))
-      // Three fixed columns, so the numbers line up row under row: the others' comments
-      // (brighter while threads are open), your replies, approvals. An empty one keeps its room.
-      .child((() => {
-        const mine = pr.mineComments ?? 0, theirs = (pr.comments ?? 0) - mine;
-        // Plain, tight columns: the others' count, ↩ your replies, ✓ approvals.
-        const cell = (text, color, w) => h_flex().flex_none().w(w).items_center().justify_end().text_size(11).text_color(color).when(Boolean(text), (x) => x.child(div().child(text)));
-        return h_flex().id(`rp-own-c-${pr.number}`).flex_none().gap(2).items_center()
-          .tooltip(`${theirs} comment${theirs === 1 ? "" : "s"} from others · ${mine} yours${pr.openThreads ? ` · ${pr.openThreads} open thread${pr.openThreads === 1 ? "" : "s"}` : ""} · ${pr.approvals ?? 0} approval${pr.approvals === 1 ? "" : "s"}`)
-          .child(cell(theirs > 0 ? String(theirs) : "", pr.openThreads > 0 ? t.foreground : t.muted, 16))
-          .child(cell(mine > 0 ? `↩${mine}` : "", t.dim, 22))
-          .child(cell(pr.approvals > 0 ? `✓${pr.approvals}` : "", t.ansi2, 20));
-      })());
-    const label = (text, n) => h_flex().h(24).px(8).gap(6).flex_none().items_center().text_size(11.5).font_medium().text_color(t.dim)
-      .child(div().child(text)).when(n > 0, (el) => el.child(div().text_size(11).child(String(n))));
-    const rows = [
-      // Your rows sit close together (the list's gap is for the cards below).
-      ...(own.length ? [v_flex().flex_none().children(own.map(ownRow)), label("Review", todo.length)] : []),
-      ...repos.map(card),
-    ];
-
-    const refresh = this.loading
-      ? svg("mods/workspace-chrome/spinner.svg").size(15).flex_none().text_color(t.dim).spin(900)
-      : div()
-          .id("rp-refresh")
-          .text_size(13)
-          .text_color(t.dim)
-          .cursor_pointer()
-          .hover((s) => s.text_color(t.foreground))
-          .p(3)
-          .rounded(5)
+      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).items_center().pt(10)
+        .child(v_flex().id("rp-count").items_center().gap(3).px(6).py(5).rounded(6).cursor_pointer()
           .hover((s) => s.bg(t.hover))
-          .tooltip("Refresh")
-          .on_click((_e, cx) => this.refresh(cx))
-          .child(svg("icons/review-prs-refresh.svg").size(15));
+          .tooltip(`${requested.length} PRs waiting for your review`)
+          .on_click(() => run("my-agents.home:review"))
+          .child(svg("mods/workspace-chrome/git-compare.svg").size(15).text_color(requested.length ? t.muted : t.dim))
+          .child(div().text_size(11.5).font_semibold().text_color(requested.length ? t.foreground : t.dim).child(String(requested.length))));
+    }
 
-    return v_flex()
-      .size_full()
-      .min_h(0)
-      .bg(t.chrome)
-      .border_t(1)
-      .border_color(t.border)
-      .text_size(13)
-      .child(
-        h_flex()
-          .px(16)
-          .h(41)
-          .pt(14)
-          .pb(5)
-          .flex_none()
-          .items_center()
-          .justify_between()
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(div().text_size(11.5).font_medium().text_color(t.dim).child(own.length ? "Your PRs" : "Review"))
-              .when((own.length || todo.length) > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(own.length || todo.length)))),
-          )
-          .child(
-            h_flex()
-              .gap(4)
-              .items_center()
-              .child(
-                div()
-                  .id("rp-home")
-                  .text_size(13)
-                  .text_color(t.dim)
-                  .cursor_pointer()
-                  .hover((s) => s.text_color(t.foreground))
-                  .p(3)
-                  .rounded(5)
-                  .hover((s) => s.bg(t.hover))
-                  .tooltip("Review Dashboard (⌘⇧O)")
-                  .on_click(() => this.home())
-                  .child(svg("icons/review-prs-home.svg").size(15)),
-              )
-              .child(refresh),
-          ),
-      )
-      .when(Boolean(this.error), (el) =>
-        el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked).child(this.error)),
-      )
-      .when(!this.error && !this.loading && todo.length === 0, (el) =>
-        el.child(div().px(16).text_size(12).text_color(t.dim).child("Nothing waiting for your review.")),
-      )
-      .child(v_flex().id("rp-list").flex_1().min_h(0).px(8).pb(8).overflow_y_scrollbar()
-        // The rows at their own height: the block is sized from it (see fit).
-        .child(v_flex().id("rp-content").flex_none().w_full().gap(6).pt(2)
-          .on_size_change((size) => { this.contentH = size.height; this.fit(); })
-          .children(rows)));
+    // Repo tabs: those where an agent needs you, then with drafts ready, then by count, name.
+    const byRepo = new Map();
+    for (const pr of all) { if (!byRepo.has(pr.repo)) byRepo.set(pr.repo, []); byRepo.get(pr.repo).push(pr); }
+    const needs = (r) => byRepo.get(r).some((p) => agentOf(p)?.status === "blocked");
+    const ready = (r) => byRepo.get(r).some((p) => { const a = agentOf(p); return !p.posted && a && (a.status === "done" || a.status === "idle"); });
+    const repos = [...byRepo.keys()].sort((a, b) => (needs(b) - needs(a)) || (ready(b) - ready(a)) || (byRepo.get(b).length - byRepo.get(a).length) || a.localeCompare(b));
+    // The strip keeps the person's picks in front (a repo chosen from +N takes the last slot).
+    const order = [...this.order.filter((r) => repos.includes(r)), ...repos.filter((r) => !this.order.includes(r))];
+    this.tabsNow = order;
+    // The selected tab stays where you left it, whatever the order does; only a first start
+    // (nothing chosen yet) picks the first, and that choice is kept too.
+    if (!this.repoTab && order[0]) { this.repoTab = order[0]; try { localStorage.setItem("repoTab", this.repoTab); } catch {} }
+    if (this.repoTab && !order.includes(this.repoTab)) { order.push(this.repoTab); byRepo.set(this.repoTab, []); }
+    const W = this.width ?? 343;
+    // About 92 px a tab with its count; the icon and the tools take ~90.
+    const fit = Math.max(1, Math.floor((W - 16 - 22 - 70) / 92));
+    let strip = order.slice(0, fit);
+    if (this.repoTab && !strip.includes(this.repoTab)) strip = [...strip.slice(0, fit - 1), this.repoTab];
+    const more = order.filter((r) => !strip.includes(r));
+    const name = (r) => r.split("/")[1];
+    const dotOf = (r) => (needs(r) ? t.blocked : ready(r) ? (t.done ?? t.accent) : null);
+    const needN = requested.filter((p) => agentOf(p)?.status === "blocked").length;
+
+    const tabEl = (r) => {
+      const on = r === this.repoTab, d = dotOf(r), n = byRepo.get(r).length;
+      return h_flex().id(`rv-t-${r}`).relative().h_full().px(6).gap(6).items_center().cursor_pointer().text_size(11.5)
+        .text_color(on ? t.foreground : t.dim).when(on, (e) => e.font_semibold())
+        .hover((s) => s.text_color(t.foreground))
+        .tooltip(`${name(r)} · ${n} PR${n === 1 ? "" : "s"}${needs(r) ? " · its review agent asks you something" : ready(r) ? " · drafts ready" : ""}`)
+        .on_click((_e, cx) => this.pickRepo(r, cx))
+        .child(div().child(name(r)))
+        .child(div().text_size(11).font_normal().text_color(t.dim).child(String(n)))
+        .when(Boolean(d), (e) => e.child(div().size(6).rounded(3).bg(d)))
+        .when(on, (e) => e.child(div().absolute().left(6).right(6).bottom(0).h(2).rounded(1).bg(t.foreground)));
+    };
+    const moreBtn = more.length ? h_flex().id("rv-more").relative().h(22).pl(7).pr(5).gap(1).items_center().rounded(5).text_size(11.5).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.bg(t.border).text_color(t.foreground))
+      .tooltip(`${more.length} more repo${more.length === 1 ? "" : "s"} with review requests`)
+      .on_click(() => openOverlay({ mod: "review-prs", kind: "popup", width: 188, height: 8 + more.length * 26, props: { moreRepos: more.map((r) => ({ repo: r, n: byRepo.get(r).length, dot: needs(r) ? "blocked" : ready(r) ? "done" : null })) } }))
+      .child(div().child(`+${more.length}`))
+      .child(svg("icons/sb14-chev-d.svg").size(14))
+      .when(more.some(needs), (e) => e.child(div().absolute().top(3).right(2).size(5).rounded(3).bg(t.blocked))) : null;
+    const refreshBtn = this.loading
+      ? div().size(22).flex().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.dim).spin(900))
+      : div().id("rv-refresh").size(22).flex().items_center().justify_center().rounded(4).text_color(t.dim).cursor_pointer()
+          .hover((s) => s.bg(t.border).text_color(t.foreground))
+          .tooltip(feedS.at ? `Refresh · updated ${age(new Date(feedS.at).toISOString(), now)} ago` : "Refresh")
+          .on_click((_e, cx) => this.refresh(cx))
+          .child(svg("icons/sb14-refresh.svg").size(14));
+
+    // The selected repo's rows: agents (needs you, working, ready), then posted, then the
+    // rest newest first; a stack keeps together where its most urgent PR would be.
+    const list = (byRepo.get(this.repoTab) ?? []).slice().sort((a, b) => urgency(b) - urgency(a) || Date.parse(b.updated) - Date.parse(a.updated));
+    const rows = [];
+    for (const pr of list) {
+      if (rows.includes(pr)) continue;
+      if (!pr.stack) { rows.push(pr); continue; }
+      rows.push(...list.filter((q) => q.stack?.root === pr.stack.root).sort((x, y) => x.stack.at - y.stack.at));
+    }
+    const line = alpha(t.foreground, "33");
+    this.rowsNow = rows;
+    const keysHere = this.handle?.is_focused?.() ?? false;
+    this.cur = Math.max(0, Math.min(this.cur ?? 0, rows.length - 1));
+    const reviewRow = (pr, k) => {
+      const a = agentOf(pr);
+      const chip = this.chipOf(pr, a, t, pr.posted);
+      const key = `${pr.repo}#${pr.number}`;
+      const hot = this.hoveredRow === key;
+      const action = !a && !pr.posted ? "review" : pr.posted && a ? "close" : null;
+      // A posted review is finished: its Close stays shown; "review" shows on hover.
+      const showAction = hot && action === "review";
+      const closeBtn = action === "close" ? h_flex().id(`rv-close-${key}`).flex_none().h(24).px(9).gap(5).items_center().rounded(6)
+        .border_1().border_color(t.border).text_size(12).font_medium().text_color(t.muted)
+        .hover((s) => s.bg(alpha(t.blocked, "22")).border_color(alpha(t.blocked, "66")).text_color(t.blocked))
+        .tooltip("Ends the review agent and closes its tab · backspace")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.closeAgent(a, key, cx); cx.notify(); })
+        .child(svg("icons/sb14-x.svg").size(14)).child(div().child("Close")) : null;
+      const prev = rows[k - 1], next = rows[k + 1];
+      const inStack = Boolean(pr.stack);
+      const above = inStack && prev?.stack?.root === pr.stack.root;
+      const below = inStack && next?.stack?.root === pr.stack.root;
+      const tip = pr.posted ? `${name(pr.repo)} #${pr.number} · you posted this review, its agent is finished · ⏎ opens its tab, ⌫ closes the agent`
+        : a ? `${name(pr.repo)} #${pr.number} · ${a.status === "blocked" ? "the review agent asks you something" : a.status === "working" ? "its review agent is reviewing" : "its review is ready"} · ⏎ opens the PR · a shows the agent`
+        : `${name(pr.repo)} #${pr.number} · ⏎ opens the PR · r starts a review agent`;
+      const open = () => { const ag = agentOf(pr); if (ag || pr.posted) this.diff(pr); else this.startReview(pr, cx); };
+      return h_flex().id(`rv-${key}`).relative().h(52).px(8).py(8).gap(9).items_start().rounded(8).cursor_pointer().flex_none()
+        .hover((s) => s.bg(t.hover))
+        .when(keysHere && k === this.cur, (e) => e.border_1().border_color(t.accent ?? t.foreground))
+        .tooltip(tip)
+        .on_hover((h, cx) => { this.hoveredRow = h ? key : this.hoveredRow === key ? null : this.hoveredRow; cx.notify(); })
+        .on_click(() => this.diff(pr))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          const items = [["Open PR view", "act", { mod: "review-prs", do: "open", pr }],
+            ...(a ? [["Show the review agent", "act", { mod: "review-prs", do: "agent", pr }]] : pr.posted ? [] : [["Start review agent", "act", { mod: "review-prs", do: "review", pr }]]),
+            ["Open on GitHub", "open-url", { url: pr.url }],
+            ...(pr.posted && a ? [["Close the agent", "act", { mod: "review-prs", do: "close", pr }]] : [])];
+          openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: 12 + items.length * 30, props: { tab: "items", items } });
+        })
+        // A stack's line through the slot's centre, meeting the next row's across the gap.
+        .when(above, (e) => e.child(div().absolute().left(18).top(-3).h(11).w(2).bg(line)))
+        .when(below, (e) => e.child(div().absolute().left(18).top(30).bottom(-3).w(2).bg(line)))
+        .child(div().w(22).h(18).flex_none().flex().items_center().justify_center()
+          .child(pr.posted
+            ? div().size(18).rounded(9).bg(alpha(t.ansi2 ?? t.done, "26")).flex().items_center().justify_center().child(svg("icons/sb14-check.svg").size(11).text_color(t.ansi2 ?? t.done))
+            : a ? this.crab(t, a) : svg("icons/sb14-pr.svg").size(14).text_color(t.muted)))
+        .child(v_flex().flex_1().min_w(0).gap(2).when(showAction, (e) => e.mr(66))
+          .child(h_flex().h(18).gap(8).items_center()
+            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(pr.posted ? t.dim : t.foreground).child(String(pr.title).replace(/^(\s*\[[^\]]*\]\s*)+/, "")))
+            .when(Boolean(closeBtn), (x) => x.child(closeBtn))
+            .when(!closeBtn, (x) => x.child(div().flex_none().text_size(11).text_color(t.dim).when(showAction, (y) => y.opacity(0)).child(age(pr.updated, now)))))
+          .child(h_flex().h(16).gap(6).items_center().text_size(11.5)
+            .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+              .child(div().flex_none().text_color(t.muted).child(`#${pr.number}`))
+              .when(inStack, (x) => x.child(div().flex_none().text_color(t.dim).child(`${pr.stack.at + 1}/${pr.stack.of}`)))
+              .when(Boolean(pr.author), (x) => x.child(div().min_w(0).truncate().text_color(t.dim).child(pr.authorIsBot ? "bot" : pr.author)))
+              .when(Boolean(pr.posted), (x) => x.child(div().flex_none().text_color(t.ansi2 ?? t.done).child("· review posted"))))
+            .when(Boolean(chip) && !chip.posted, (x) => x.child(chip.posted
+              ? div()
+              : h_flex().flex_none().h(16).px(6).gap(5).items_center().rounded(5).bg(alpha(chip.color, "26")).text_size(10.5).font_semibold().text_color(chip.color)
+                  .when(showAction, (y) => y.opacity(0))
+                  .when(Boolean(chip.spin), (y) => y.child(svg("mods/workspace-chrome/spinner.svg").size(8).text_color(chip.color).spin(900)))
+                  .child(div().child(chip.text))))))
+        // One tall action on hover, across both lines, over the row's right end.
+        .when(showAction, (e) => e.child(h_flex().id(`rv-act-${key}`).absolute().right(8).top(9).bottom(9).w(64).gap(5).items_center().justify_center()
+          .rounded(5).border_1().border_color(t.border).text_size(11.5).font_medium().text_color(t.muted)
+          .when(action === "close", (x) => x.hover((s) => s.bg(alpha(t.blocked, "22")).border_color(alpha(t.blocked, "66")).text_color(t.blocked)))
+          .when(action !== "close", (x) => x.hover((s) => s.bg(t.border).text_color(t.foreground)))
+          .on_click((_e, cx) => { cx.stop_propagation(); if (action === "review") this.startReview(pr, cx); else this.closeAgent(a, key, cx); cx.notify(); })
+          .when(action === "close", (x) => x.child(svg("icons/sb14-x.svg").size(14)))
+          .child(div().child(action === "review" ? "r review" : "Close"))));
+    };
+
+    // The section's size follows the window (a share of it) and the person's drag.
+    const vhNow = globalThis.window?.viewport_size?.()?.height;
+    if (vhNow !== this.lastFitVh || !this.fitted) { this.lastFitVh = vhNow; cx.timer.after(0, () => this.fit()); }
+
+    return v_flex().id("rv-root").relative().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
+      .when(Boolean(this.handle), (e) => e.track_focus(this.handle).on_key_down((ev, cx) => this.onKey(ev, cx)))
+      // A click anywhere here gives it the keys (and remembers where they were).
+      .on_mouse_down("left", (_e, cx) => { if (!this.handle?.is_focused?.()) { this.prevPane = focused()?.pane ?? this.prevPane; this.handle?.focus(); cx.notify(); } })
+      .on_size_change((size, cx) => { if (Math.abs((this.width ?? 0) - size.width) >= 1) { this.width = size.width; cx.notify(); } if (Math.abs((this.height ?? 0) - size.height) >= 2) { this.height = size.height; cx.timer.after(0, () => this.fit()); } })
+      // The grip: the top edge drags (Herdr's own edge between the blocks).
+      .child(div().absolute().top(-2).left(0).right(0).flex().justify_center().child(div().w(28).h(4).rounded(2).bg(t.border)))
+      .child(h_flex().flex_none().h(38).px(8).items_stretch().border_b(1).border_color(t.border)
+        .child(div().flex_none().mr(6).flex().items_center().tooltip(`Review · ${requested.length} PRs ask for your review, ${needN} need you`)
+          .child(svg("icons/sb14-pr.svg").size(16).text_color(t.foreground)))
+        .child(h_flex().flex_1().min_w(0).gap(2).items_stretch().children(strip.map(tabEl)))
+        .child(h_flex().flex_none().gap(4).items_center().when(Boolean(moreBtn), (e) => e.child(moreBtn)).child(refreshBtn)))
+      .when(Boolean(this.error), (e) => e.child(div().px(16).pt(6).text_size(11.5).text_color(t.blocked).child(this.error)))
+      .child(v_flex().id("rv-list").flex_1().min_h(0).px(8).pt(6).pb(8).gap(3).overflow_y_scrollbar()
+        .when(!all.length && !this.loading, (e) => e.child(div().p(16).text_size(12).text_color(t.dim).child("Nothing waiting for your review.")))
+        .children(rows.map(reviewRow)));
   }
 }
