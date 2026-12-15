@@ -1372,8 +1372,8 @@ export default class ClaudeReader extends View {
 
   // The small "GitHub" button on a PR row; the row itself opens the PR in Herdr.
   ghButton(p, t, id) {
-    return div().id(id).flex_none().px(6).h(18).flex().items_center().gap(3).rounded(5).cursor_pointer()
-      .border_1().border_color(t.border).text_size(10.5).text_color(t.dim)
+    return div().id(id).flex_none().px(9).h(24).flex().items_center().gap(3).rounded(6).cursor_pointer()
+      .border_1().border_color(t.border).text_size(11.5).text_color(t.muted)
       .hover((h) => h.text_color(t.foreground).bg(t.hover))
       .tooltip("Open on GitHub")
       .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [p.url]).catch(() => {}); })
@@ -1462,7 +1462,7 @@ export default class ClaudeReader extends View {
 
   // A quiet card for what is secondary (PRs only named, items already closed): a header with
   // the count, and the rows inside the same card once opened.
-  fold(t, id, title, count, shown, toggle, rows) {
+  fold(t, id, title, count, shown, toggle, rows, hover = false) {
     return v_flex().min_w(0).rounded(8).border_1().border_color(t.border).overflow_hidden()
       // GPUI does not clip a child's fill to the card's rounded corners, so the header rounds its
       // own (the top two when open) and the rows keep no fill of their own.
@@ -1474,7 +1474,10 @@ export default class ClaudeReader extends View {
         .child(div().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).child(String(count)))
         .child(div().flex_1())
         .child(svg(`mods/workspace-chrome/chevron-${shown ? "down" : "right"}.svg`).size(11).text_color(t.dim)))
-      .when(shown, (e) => e.children(rows.map((r) => div().min_w(0).border_t(1).border_color(t.border).child(r))));
+      .when(shown, (e) => e.children(rows.map((r, k) => div().id(`${id}-row-${k}`).min_w(0).border_t(1).border_color(t.border)
+        .when(k === rows.length - 1, (x) => x.rounded_bl(7).rounded_br(7))
+        .when(hover, (x) => x.hover((h) => h.bg(t.hover)))
+        .child(r))));
   }
 
   // The branches this session made (created or pushed, as my-agents' owns.py reads them from
@@ -1630,8 +1633,8 @@ export default class ClaudeReader extends View {
             .child(div().flex_none().size(7).mt(5).rounded(4).border_1().border_color(t.blocked))
             .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(x.text))
             .child(div().flex_none().text_size(11).mt(1).text_color(t.dim).child(ago(x.at)))
-            .child(div().id(`sd-open-done-${k}`).flex_none().px(7).h(20).flex().items_center().rounded(5).cursor_pointer()
-              .border_1().border_color(t.border).text_size(11).text_color(t.muted)
+            .child(div().id(`sd-open-done-${k}`).flex_none().px(10).h(24).flex().items_center().rounded(6).cursor_pointer()
+              .border_1().border_color(t.border).text_size(11.5).text_color(t.muted)
               .hover((h) => h.bg(alpha(t.ansi2, "1f")).text_color(t.ansi2).border_color(alpha(t.ansi2, "66")))
               .tooltip("Done, or no longer needed")
               .on_click((_e, cx) => this.closeOpen(x.id, cx))
@@ -1656,11 +1659,14 @@ export default class ClaudeReader extends View {
               const tone = merged ? t.ansi5 ?? t.accent : t.ansi1;
               return h_flex().id(`sd-pr-s-${k}`).gap(8).items_center().px(10).py(7).min_w(0).cursor_pointer()
                 .when(k > 0, (x) => x.border_t(1).border_color(t.border))
+                .when(k === 0, (x) => x.rounded_tl(7).rounded_tr(7))
+                .when(k === work.shipped.length - 1, (x) => x.rounded_bl(7).rounded_br(7))
+                .hover((h) => h.bg(t.hover))
                 .tooltip("Open in Herdr")
                 .on_click(() => this.openPr(p))
                 .child(svg(`mods/workspace-chrome/${merged ? "circle-check" : "x"}.svg`).flex_none().size(13).text_color(tone))
                 .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
-                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.title ?? ""))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(p.title ?? ""))
                 .child(div().flex_none().text_size(10.5).text_color(tone).child(merged ? "Merged" : "Closed"))
                 .child(this.ghButton(p, t, `sd-pr-s-gh-${k}`));
             }))))
@@ -1682,7 +1688,7 @@ export default class ClaudeReader extends View {
                   .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(alpha(tone, "1f")).text_color(tone)
                     .child(st === "MERGED" ? "Merged" : st === "CLOSED" ? "Closed" : p.draft ? "Draft" : "Open"))
                   .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child([p.author, (p.repo ?? "").split("/").pop()].filter(Boolean).join(" · "))));
-            }))))
+            }), true)))
           ));
     col = col
         // The session's branches and where they are checked out: a PR's state when there is
@@ -1703,21 +1709,20 @@ export default class ClaudeReader extends View {
             const failed = this.cleanErr?.branch === b.branch ? this.cleanErr.text : null;
             return v_flex().id(`sd-br-${k}`).min_w(0).gap(5).px(10).py(8).rounded(8).border_1().border_color(b.here ? alpha(t.accent ?? t.ansi4, "66") : t.border)
               .when(Boolean(b.dir), (x) => x.cursor_pointer().hover((h) => h.bg(t.hover)).tooltip(`Open ${where} in Finder`).on_click(() => exec("open", [b.dir]).catch(() => {})))
-              .opacity(merged ? 0.75 : 1)
               .child(h_flex().gap(7).items_center().min_w(0)
-                .child(svg("mods/workspace-chrome/git-branch.svg").flex_none().size(12).text_color(b.here ? t.accent ?? t.ansi4 : t.muted))
+                .child(svg("mods/workspace-chrome/git-branch.svg").flex_none().size(12).text_color(b.here ? t.accent ?? t.ansi4 : t.foreground))
                 .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).text_color(t.foreground).child(b.branch))
                 .when(b.here, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.accent ?? t.ansi4).child("here"))))
-              .child(div().truncate().font_family(mono).text_size(10.5).text_color(t.dim).child(where))
-              .child(h_flex().gap(5).flex_wrap()
+              .child(div().truncate().font_family(mono).text_size(11).text_color(t.muted).child(where))
+              .child(h_flex().gap(5).items_center().flex_wrap()
                 .child(merged ? chip(pr ? `#${pr.number} merged` : "Merged", t.ansi5 ?? t.accent)
                   : pr ? chip(`PR #${pr.number}`, t.ansi2)
                   : b.pushed ? chip("Pushed, no PR", t.working)
                   : chip("Local only", t.muted))
                 .when(b.dirty > 0, (x) => x.child(chip(`${b.dirty} uncommitted`, t.working)))
                 .when((b.ahead ?? 0) > 0, (x) => x.child(chip(`${b.ahead} unpushed`, t.working)))
-                .when(tidy && !armed, (x) => x.child(div().id(`sd-br-clean-${k}`).flex_none().px(7).h(17).flex().items_center().rounded(4).cursor_pointer()
-                  .border_1().border_color(t.border).text_size(10.5).text_color(t.muted)
+                .when(tidy && !armed, (x) => x.child(div().id(`sd-br-clean-${k}`).flex_none().px(9).h(24).flex().items_center().rounded(6).cursor_pointer()
+                  .border_1().border_color(t.border).text_size(11.5).text_color(t.muted)
                   .hover((h) => h.text_color(t.foreground).bg(t.hover))
                   .tooltip(b.dir ? "Remove the worktree and the local branch" : "Delete the local branch")
                   .on_click((_e, cx) => { cx.stop_propagation(); this.cleanArm = b.branch; this.cleanErr = null; cx.notify(); })
@@ -1725,11 +1730,11 @@ export default class ClaudeReader extends View {
               .when(tidy && armed, (x) => x.child(h_flex().gap(6).items_center().px(8).py(6).rounded(6).bg(alpha(t.ansi1, "12")).border_1().border_color(alpha(t.ansi1, "40"))
                 .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).child(busy ? "Removing…" : b.dir ? "Remove the worktree and the local branch?" : "Delete the local branch?"))
                 .when(!busy, (y) => y
-                  .child(div().id(`sd-br-no-${k}`).flex_none().px(7).h(20).flex().items_center().rounded(5).cursor_pointer().text_size(11).text_color(t.muted)
+                  .child(div().id(`sd-br-no-${k}`).flex_none().px(10).h(26).flex().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
                     .hover((h) => h.bg(t.hover))
                     .on_click((_e, cx) => { cx.stop_propagation(); this.cleanArm = null; cx.notify(); })
                     .child("Cancel"))
-                  .child(div().id(`sd-br-yes-${k}`).flex_none().px(7).h(20).flex().items_center().rounded(5).cursor_pointer().text_size(11)
+                  .child(div().id(`sd-br-yes-${k}`).flex_none().px(10).h(26).flex().items_center().rounded(6).cursor_pointer().text_size(11.5)
                     .bg(alpha(t.ansi1, "26")).text_color(t.ansi1).hover((h) => h.bg(alpha(t.ansi1, "40")))
                     .on_click((_e, cx) => { cx.stop_propagation(); this.cleanUp(b, cx); })
                     .child("Remove")))))
