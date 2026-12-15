@@ -621,6 +621,7 @@ export default class ClaudeReader extends View {
     cx.timer.every(30000, (cx) => { if (!this.inView()) return; this.file = null; this.poll(cx); });
     // The PRs' checks and reviews move on their own; ask GitHub again every minute and a half.
     cx.timer.every(90000, (cx) => { if (this.inView() && this.prRefs?.length) this.loadPrs(cx); });
+    cx.timer.every(30000, (cx) => { if (this.inView() && (props()?.part ?? "both") !== "chat") this.loadBranches(cx); });
     // review-prs and my-agents publish on their own time; draw again when what they say moves.
     cx.timer.every(3000, (cx) => {
       if (!this.inView()) return;
@@ -772,6 +773,7 @@ export default class ClaudeReader extends View {
               this.turnNow = got.turn ?? 0;
               const prKey = JSON.stringify(got.prs ?? []);
               if (prKey !== this.prKey) { this.prKey = prKey; this.prRefs = got.prs ?? []; this.loadPrs(cx); }
+              if (!this.branches) this.loadBranches(cx);
               this.askedAt = got.askedAt ? Date.parse(got.askedAt) : null;
               // The plan Claude keeps for this request (the plan-steps mod writes it).
               this.plan = JSON.parse((await readTextFile(`${home()}/.claude/state/plan/${this.terminal()}.json`)) ?? "null");
@@ -1384,13 +1386,15 @@ export default class ClaudeReader extends View {
         .when(open && replied > 0, (x) => x.child(chip(`${replied} replied, not resolved`, t.dim))));
   }
 
-  // Files the session wrote outside its folder, by Write and Edit (summed per file), and the
+  // Files the session wrote outside its folder (scratch in /tmp aside), by Write and Edit (summed per file), and the
   // artefacts it published. A change made by a shell command is not seen here.
   outside() {
     const files = new Map();
     const cwd = this.cwd;
     for (const x of this.steps ?? []) {
       if (!x.file || !cwd || x.file === cwd || x.file.startsWith(`${cwd}/`)) continue;
+      // Scratch (a PR body or a draft in /tmp) is not a change anyone keeps.
+      if (/^\/(private\/)?tmp\//.test(x.file)) continue;
       const f = files.get(x.file) ?? { add: 0, del: 0 };
       f.add += x.add ?? 0; f.del += x.del ?? 0;
       files.set(x.file, f);
@@ -1400,23 +1404,60 @@ export default class ClaudeReader extends View {
     return { files: [...files].reverse(), pages: [...pages.values()].reverse() };
   }
 
-  // Each prompt and the status line its answer opened with (✓, ⚠ or ✗ and the headline; else
-  // its first sentence), newest first.
-  sessionIndex() {
-    const out = [];
-    let cur = null;
-    for (const x of this.entries ?? []) {
-      if (x.k === "you") { cur = { id: x.id, ask: (x.text ?? "").replace(/\[Image #\d+\]\s*/g, "").replace(/\s+/g, " ").trim() || "Image", said: "" }; out.push(cur); }
-      else if (x.k === "text" && cur) cur.last = x.text;
-    }
-    for (const x of out) {
-      const first = (x.last ?? "").split("\n").find((l) => l.trim()) ?? "";
-      const m = /^\s*(?:\*\*)?\s*([✓⚠✗])\uFE0F?\s+(.+)/.exec(first);
-      x.mark = m ? m[1] : null;
-      x.said = (m ? `${m[1]} ${m[2]}` : first).replace(/[*`]/g, "").trim();
-      delete x.last;
-    }
-    return out.reverse();
+  // A quiet card for what is secondary (PRs only named, items already closed): a header with
+  // the count, and the rows inside the same card once opened.
+  fold(t, id, title, count, shown, toggle, rows) {
+    return v_flex().rounded(8).border_1().border_color(t.border).overflow_hidden()
+      .child(h_flex().id(`${id}-head`).gap(8).items_center().px(10).h(30).cursor_pointer()
+        .when(shown, (x) => x.bg(t.raised)).hover((h) => h.bg(t.hover))
+        .on_click((_e, cx) => { toggle(); cx.notify(); })
+        .child(div().text_size(11.5).font_medium().text_color(t.muted).child(title))
+        .child(div().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).child(String(count)))
+        .child(div().flex_1())
+        .child(svg(`mods/workspace-chrome/chevron-${shown ? "down" : "right"}.svg`).size(11).text_color(t.dim)))
+      .when(shown, (e) => e.children(rows.map((r) => div().border_t(1).border_color(t.border).child(r))));
+  }
+
+  // The branches this session made (created or pushed, as my-agents' owns.py reads them from
+  // the transcript) and the one its folder has out: each with its worktree, what is not
+  // committed or pushed, and its PR. Git is asked again every 30 seconds while in view.
+  loadBranches(cx) {
+    if (this.branchBusy || !this.file || !this.cwd) return;
+    this.branchBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const o = this.owns?.file === this.file ? this.owns : { file: this.file, size: 0, branches: [] };
+        const r = await exec("python3", ["-I", `${appHome()}/mods/my-agents/owns.py`, this.file, String(o.size)]).catch(() => null);
+        try {
+          const got = JSON.parse(r?.stdout ?? "null");
+          if (got) { for (const b of got.branches) if (!o.branches.includes(b)) o.branches.push(b); o.size = got.size; }
+        } catch {}
+        this.owns = o;
+        const git = (dir, args) => exec("git", ["-C", dir, ...args]).catch(() => null);
+        const trees = new Map();
+        let path = null;
+        for (const line of ((await git(this.cwd, ["worktree", "list", "--porcelain"]))?.stdout ?? "").split("\n")) {
+          if (line.startsWith("worktree ")) path = line.slice(9);
+          else if (line.startsWith("branch refs/heads/") && path) trees.set(line.slice(18), path);
+        }
+        const head = await git(this.cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+        const here = head?.code === 0 ? head.stdout.trim() : null;
+        const names = o.branches.filter((b) => !["origin", "HEAD", "master", "main"].includes(b));
+        if (here && !["HEAD", "master", "main"].includes(here) && !names.includes(here)) names.unshift(here);
+        this.branches = await Promise.all(names.map(async (b) => {
+          const dir = trees.get(b) ?? null;
+          const at = dir ?? this.cwd;
+          const exists = (await git(at, ["rev-parse", "--verify", "--quiet", `refs/heads/${b}`]))?.code === 0;
+          const pushed = (await git(at, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${b}`]))?.code === 0;
+          const ahead = pushed ? Number((await git(at, ["rev-list", "--count", `origin/${b}..${b}`]))?.stdout?.trim() || 0) : null;
+          const dirty = dir ? ((await git(dir, ["status", "--porcelain"]))?.stdout ?? "").split("\n").filter(Boolean).length : 0;
+          return { branch: b, dir, exists, pushed, ahead, dirty, here: b === here };
+        }));
+      } finally {
+        this.branchBusy = false;
+        cx.notify();
+      }
+    });
   }
 
   side(t, status, alone = false) {
@@ -1480,7 +1521,6 @@ export default class ClaudeReader extends View {
 
     const work = this.sessionPrs();
     const outside = this.outside();
-    const index = this.sessionIndex();
     // Open items, less those you just marked Done (until plan-steps writes the file again).
     const open = (this.plan?.open ?? []).filter((x) => !this.closing?.has(x.id));
     const done = this.plan?.done ?? [];
@@ -1503,40 +1543,35 @@ export default class ClaudeReader extends View {
             .child(div().h_full().rounded(2).bg(stateColor).w(Math.max(4, Math.round((this.barW ?? 300) * doneN / steps.length))))))
           .when(Boolean(lead), (e) => e.child(div().text_size(12.5).text_color(t.foreground).child(lead))));
     col = col
-        // The pull requests this session touches, as GitHub has them now, and branches it pushed
-        // that wait for one
-        .when(Boolean(work.prs.length || work.branches.length || work.mentioned.length), (e) => e.child(v_flex().gap(6)
+        // The pull requests this session touches, as GitHub has them now (its branches are below)
+        .when(Boolean(work.prs.length || work.mentioned.length), (e) => e.child(v_flex().gap(6)
           .child(label(`PULL REQUESTS · ${work.prs.length}`))
           .children(work.prs.map((p, k) => this.prRow(p, k, t)))
-          // Other PRs the session named (someone else's, a merged one): one folded line, then
-          // a line each, so they never take the panel.
-          .when(work.mentioned.length > 0, (el) => el.child(h_flex().id("sd-pr-more").gap(6).items_center().px(10).py(3).rounded(6).cursor_pointer()
-            .hover((h) => h.bg(t.hover))
-            .on_click((_e, cx) => { this.mentionedShown = !this.mentionedShown; cx.notify(); })
-            .child(svg(`mods/workspace-chrome/chevron-${this.mentionedShown ? "down" : "right"}.svg`).size(10).text_color(t.dim))
-            .child(div().text_size(11).text_color(t.dim).child(`Also mentioned · ${work.mentioned.length}`))))
-          .when(work.mentioned.length > 0 && Boolean(this.mentionedShown), (el) => el.children(work.mentioned.map((p, k) => {
-            const st = p.state ?? "OPEN";
-            const tone = st === "MERGED" ? t.ansi5 ?? t.accent : st === "CLOSED" ? t.ansi1 : t.ansi2;
-            return h_flex().id(`sd-pr-m-${k}`).gap(8).items_center().px(10).py(3).rounded(6).cursor_pointer().min_w(0)
-              .hover((h) => h.bg(t.hover))
-              .on_click(() => exec("open", [p.url]).catch(() => {}))
-              .child(div().flex_none().size(6).rounded(3).bg(tone))
-              .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`#${p.number}`))
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(p.title ?? ""))
-              .child(div().flex_none().text_size(10.5).text_color(t.dim).child(st === "OPEN" ? (p.repo ?? "").split("/").pop() : st.toLowerCase()));
-          })))
-          .children(work.branches.map((b, k) => h_flex().id(`sd-br-${k}`).gap(8).items_center().px(10).py(6).rounded(8)
-            .border_1().border_color(t.border).text_size(12)
-            .child(div().flex_none().size(7).rounded(4).border_1().border_color(t.dim))
-            .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.muted).child(b.branch))
-            .child(div().flex_none().text_size(11).text_color(t.dim).child("pushed, no PR"))))));
+          // Other PRs the session named (someone else's, a merged one), folded so they never
+          // take the panel.
+          .when(work.mentioned.length > 0, (el) => el.child(this.fold(t, "sd-pr-more", "Also mentioned", work.mentioned.length, Boolean(this.mentionedShown),
+            () => { this.mentionedShown = !this.mentionedShown; },
+            work.mentioned.map((p, k) => {
+              const st = p.state ?? "OPEN";
+              const tone = st === "MERGED" ? t.ansi5 ?? t.accent : st === "CLOSED" ? t.ansi1 : t.ansi2;
+              return v_flex().id(`sd-pr-m-${k}`).gap(3).px(10).py(7).cursor_pointer().min_w(0)
+                .hover((h) => h.bg(t.hover))
+                .on_click(() => exec("open", [p.url]).catch(() => {}))
+                .child(h_flex().gap(6).items_center().min_w(0)
+                  .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(p.title ?? "")))
+                .child(h_flex().gap(6).items_center().text_size(10.5)
+                  .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(alpha(tone, "1f")).text_color(tone)
+                    .child(st === "MERGED" ? "Merged" : st === "CLOSED" ? "Closed" : p.draft ? "Draft" : "Open"))
+                  .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child([p.author, (p.repo ?? "").split("/").pop()].filter(Boolean).join(" · "))));
+            }))))
+          ));
     col = col
         // What stays open across requests (plan-steps' open_items): unverified work, a deploy not
         // confirmed, something owed to you, a decision of yours. Done closes one from here, and
-        // the closed ones fold into a line under it.
+        // the closed ones fold into a card under it.
         .when(open.length > 0 || done.length > 0, (e) => e.child(v_flex().gap(4)
-          .child(label(`OPEN · ${open.length}`))
+          .child(label(`LOOSE ENDS · ${open.length}`))
           .children(open.map((x, k) => h_flex().id(`sd-open-${k}`).gap(10).items_start().px(10).py(6).rounded(8)
             .border_1().border_color(alpha(t.blocked, "40")).bg(alpha(t.blocked, "0d"))
             .child(div().flex_none().size(7).mt(5).rounded(4).border_1().border_color(t.blocked))
@@ -1548,15 +1583,41 @@ export default class ClaudeReader extends View {
               .tooltip("Done, or no longer needed")
               .on_click((_e, cx) => this.closeOpen(x.id, cx))
               .child("Done"))))
-          .when(done.length > 0, (el) => el.child(h_flex().id("sd-done-fold").gap(6).items_center().px(10).py(3).rounded(6).cursor_pointer()
-            .hover((h) => h.bg(t.hover))
-            .on_click((_e, cx) => { this.doneShown = !this.doneShown; cx.notify(); })
-            .child(svg(`mods/workspace-chrome/chevron-${this.doneShown ? "down" : "right"}.svg`).size(10).text_color(t.dim))
-            .child(div().text_size(11).text_color(t.dim).child(`Done · ${done.length}`))))
-          .when(done.length > 0 && Boolean(this.doneShown), (el) => el.children(done.map((x, k) => h_flex().id(`sd-done-${k}`).gap(10).items_start().px(10).py(4)
-            .child(div().flex_none().text_size(11).text_color(t.ansi2).child("✓"))
-            .child(div().flex_1().min_w(0).text_size(12).text_color(t.dim).child(x.text))
-            .child(div().flex_none().text_size(11).text_color(t.dim).child(x.by === "you" ? "you" : "Claude")))))));
+          .when(done.length > 0, (el) => el.child(this.fold(t, "sd-done", "Tied up", done.length, Boolean(this.doneShown),
+            () => { this.doneShown = !this.doneShown; },
+            done.map((x, k) => h_flex().id(`sd-done-${k}`).gap(10).items_start().px(10).py(7)
+              .child(svg("mods/workspace-chrome/circle-check.svg").flex_none().mt(1).size(13).text_color(t.ansi2))
+              .child(v_flex().flex_1().min_w(0).gap(2)
+                .child(div().text_size(12).text_color(t.muted).child(x.text))
+                .child(div().text_size(10.5).text_color(t.dim).child([x.by === "you" ? "Closed by you" : "Closed by Claude", x.closedAt ? ago(x.closedAt) : null].filter(Boolean).join(" · "))))))))));
+    col = col
+        // The session's branches and where they are checked out: a PR's state when there is
+        // one, what waits to be committed or pushed, and a merged branch whose worktree can go.
+        .when(Boolean(this.branches?.length), (e) => e.child(v_flex().gap(6)
+          .child(label(`BRANCHES · ${this.branches.length}`))
+          .children(this.branches.map((b, k) => {
+            const pool = [...this.prPool(), ...Object.values(this.prExtra ?? {})];
+            const pr = pool.find((p) => (p.headRefName ?? p.branch) === b.branch && p.state !== "CLOSED") ?? null;
+            const merged = pr?.state === "MERGED" || (!pr && (shared("review.own")?.closedBranches ?? []).some((c) => c.endsWith(`:${b.branch}`)));
+            const chip = (text, tone) => div().flex_none().px(6).h(17).flex().items_center().rounded(4).bg(alpha(tone, "1c")).text_size(10.5).text_color(tone).child(text);
+            const where = b.dir ? b.dir.replace(home(), "~") : b.exists ? "No worktree" : "Gone from this repo";
+            return v_flex().id(`sd-br-${k}`).gap(5).px(10).py(8).rounded(8).border_1().border_color(b.here ? alpha(t.accent ?? t.ansi4, "66") : t.border)
+              .when(Boolean(b.dir), (x) => x.cursor_pointer().hover((h) => h.bg(t.hover)).tooltip(`Open ${where} in Finder`).on_click(() => exec("open", [b.dir]).catch(() => {})))
+              .opacity(merged ? 0.75 : 1)
+              .child(h_flex().gap(7).items_center().min_w(0)
+                .child(svg("mods/workspace-chrome/git-branch.svg").flex_none().size(12).text_color(b.here ? t.accent ?? t.ansi4 : t.muted))
+                .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).text_color(t.foreground).child(b.branch))
+                .when(b.here, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.accent ?? t.ansi4).child("here"))))
+              .child(div().truncate().font_family(mono).text_size(10.5).text_color(t.dim).child(where))
+              .child(h_flex().gap(5).flex_wrap()
+                .child(merged ? chip(pr ? `#${pr.number} merged` : "Merged", t.ansi5 ?? t.accent)
+                  : pr ? chip(`PR #${pr.number}`, t.ansi2)
+                  : b.pushed ? chip("Pushed, no PR", t.working)
+                  : chip("Local only", t.muted))
+                .when(b.dirty > 0, (x) => x.child(chip(`${b.dirty} uncommitted`, t.working)))
+                .when((b.ahead ?? 0) > 0, (x) => x.child(chip(`${b.ahead} unpushed`, t.working)))
+                .when(merged && Boolean(b.dir) && b.dirty === 0, (x) => x.child(chip("Worktree can go", t.dim))));
+          }))));
     col = col
         // What it waits on
         .when(status === "blocked", (e) => e.child(v_flex().gap(12).p(12).rounded(10).border_1().border_color(alpha(t.blocked, "73")).bg(alpha(t.blocked, "12"))
@@ -1633,20 +1694,6 @@ export default class ClaudeReader extends View {
             .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(f.replace(home(), "~").split("/").slice(0, -1).join("/")))
             .child(div().flex_none().text_color(t.ansi2).child(`+${c.add}`))
             .child(div().flex_none().text_color(t.ansi1).child(`−${c.del}`))))));
-    col = col
-        // The session at a glance: each of your prompts with how its answer began (the status
-        // line), newest first; a click opens reading mode at that prompt.
-        .when(index.length > 1, (e) => e.child(v_flex().gap(2)
-          .child(h_flex().id("sd-idx-fold").gap(6).items_center().cursor_pointer()
-            .on_click((_e, cx) => { this.indexShown = !this.indexShown; cx.notify(); })
-            .child(label(`SESSION · ${index.length}`))
-            .child(svg(`mods/workspace-chrome/chevron-${this.indexShown ? "down" : "right"}.svg`).size(10).text_color(t.dim)))
-          .when(Boolean(this.indexShown), (el) => el.children(index.map((x, k) => v_flex().id(`sd-idx-${k}`).gap(1).px(10).py(5).rounded(6).cursor_pointer()
-            .hover((h) => h.bg(t.hover))
-            .on_click(() => openOverlay({ mod: "claude-reading", kind: "dialog", width: 0.92, height: 0.92, props: { terminal: this.terminal(), jumpTo: x.id } }))
-            .child(div().text_size(12).text_color(t.foreground).truncate().child(x.ask))
-            .when(Boolean(x.said), (y) => y.child(div().text_size(11.5).truncate()
-              .text_color(x.mark === "✓" ? t.ansi2 : x.mark === "⚠" ? t.working : x.mark === "✗" ? t.ansi1 : t.dim).child(x.said))))))));
     col = col
         // Files changed in this request
         .when(files.size > 0, (e) => e.child(v_flex().gap(4)
@@ -1937,12 +1984,6 @@ export default class ClaudeReader extends View {
     const t = theme();
     const p = this.pane();
     const st = this.st;
-    // Opened from the side panel's session list: go to that prompt once the chat is read.
-    if (props()?.overlay && props()?.jumpTo && !this.jumpedTo && this.entries?.some((x) => x.id === props().jumpTo)) {
-      this.jumpedTo = true;
-      this.follow = false;
-      this.jumpTo(props().jumpTo);
-    }
     // A jump asked from the side pane, for this session's chat.
     const jump = shared(JUMP_KEY);
     if (jump && !props()?.overlay && jump.terminal === props()?.terminal && jump.at !== this.jumpSeen && Date.now() - jump.at < 3000 && (props()?.part ?? "both") !== "side") {
