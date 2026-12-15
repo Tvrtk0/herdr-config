@@ -161,6 +161,9 @@ for line in lines:
                         if not item.get("finished"): item["ended"] = r.get("timestamp")
                         if item.get("agent") and text0.strip(): item["said"] = short(text0, 220)
                     if x.get("is_error"): item["failed"] = True
+                    if item.get("name") == "mcp__artefacts__publish":
+                        m = re.search(r"https://artefacts\.sofascore\.cloud/[a-z0-9]+", text0)
+                        if m: item["url"] = m.group(0)
                     inner = x.get("content")
                     if isinstance(inner, list):
                         for b in inner:
@@ -195,6 +198,8 @@ for line in lines:
                 item = {"name": x.get("name", "tool"), "what": what(x.get("name"), x.get("input")), "turn": turn, "began": r.get("timestamp")}
                 ch = change(x.get("name"), x.get("input"))
                 if ch: item.update(ch)
+                if x.get("name") == "mcp__artefacts__publish" and isinstance(x.get("input"), dict):
+                    item["title"] = x["input"].get("title") or os.path.basename(str(x["input"].get("file_path", "")))
                 if x.get("name") in ("Agent", "Task"):
                     ai = x.get("input") if isinstance(x.get("input"), dict) else {}
                     item["agent"] = True
@@ -728,6 +733,8 @@ export default class ClaudeReader extends View {
 
   async findFile() {
     const b = await bridged(this.terminal());
+    // The session's own folder: what counts as outside it for the side panel.
+    this.cwd = b?.cwd ?? this.cwd ?? null;
     if (b) return b.transcript;
     const got = await hc(["get", this.terminal() ?? "", "--json"]);
     const pid = got.code === 0 ? JSON.parse(got.stdout)?.foreground?.pid : null;
@@ -1377,6 +1384,41 @@ export default class ClaudeReader extends View {
         .when(open && replied > 0, (x) => x.child(chip(`${replied} replied, not resolved`, t.dim))));
   }
 
+  // Files the session wrote outside its folder, by Write and Edit (summed per file), and the
+  // artefacts it published. A change made by a shell command is not seen here.
+  outside() {
+    const files = new Map();
+    const cwd = this.cwd;
+    for (const x of this.steps ?? []) {
+      if (!x.file || !cwd || x.file === cwd || x.file.startsWith(`${cwd}/`)) continue;
+      const f = files.get(x.file) ?? { add: 0, del: 0 };
+      f.add += x.add ?? 0; f.del += x.del ?? 0;
+      files.set(x.file, f);
+    }
+    const pages = new Map();
+    for (const x of this.steps ?? []) if (x.name === "mcp__artefacts__publish" && x.url) pages.set(x.url, { url: x.url, title: x.title });
+    return { files: [...files].reverse(), pages: [...pages.values()].reverse() };
+  }
+
+  // Each prompt and the status line its answer opened with (✓, ⚠ or ✗ and the headline; else
+  // its first sentence), newest first.
+  sessionIndex() {
+    const out = [];
+    let cur = null;
+    for (const x of this.entries ?? []) {
+      if (x.k === "you") { cur = { id: x.id, ask: (x.text ?? "").replace(/\[Image #\d+\]\s*/g, "").replace(/\s+/g, " ").trim() || "Image", said: "" }; out.push(cur); }
+      else if (x.k === "text" && cur) cur.last = x.text;
+    }
+    for (const x of out) {
+      const first = (x.last ?? "").split("\n").find((l) => l.trim()) ?? "";
+      const m = /^\s*(?:\*\*)?\s*([✓⚠✗])\uFE0F?\s+(.+)/.exec(first);
+      x.mark = m ? m[1] : null;
+      x.said = (m ? `${m[1]} ${m[2]}` : first).replace(/[*`]/g, "").trim();
+      delete x.last;
+    }
+    return out.reverse();
+  }
+
   side(t, status, alone = false) {
     const asked = this.askedAt ?? 0;
     const plan = this.plan ?? {};
@@ -1437,6 +1479,8 @@ export default class ClaudeReader extends View {
     }
 
     const work = this.sessionPrs();
+    const outside = this.outside();
+    const index = this.sessionIndex();
     // Open items, less those you just marked Done (until plan-steps writes the file again).
     const open = (this.plan?.open ?? []).filter((x) => !this.closing?.has(x.id));
     const done = this.plan?.done ?? [];
@@ -1571,6 +1615,38 @@ export default class ClaudeReader extends View {
               .when(Boolean(a.said) && !run, (e) => e.child(div().pl(10).border_l(2).border_color(alpha(tone, "66"))
                 .text_size(11.5).text_color(t.dim).child(a.said)));
           }))));
+    col = col
+        // What the session changed outside its own folder (settings, mods, memory, dotfiles) and
+        // what it published: these leave no trace in the repo's diff.
+        .when(outside.files.length > 0 || outside.pages.length > 0, (e) => e.child(v_flex().gap(4)
+          .child(label(`OUTSIDE THE REPO · ${outside.files.length + outside.pages.length}`))
+          .children(outside.pages.map((x, k) => h_flex().id(`sd-out-p-${k}`).gap(8).items_center().px(10).py(4).rounded(6).cursor_pointer().text_size(11.5)
+            .hover((h) => h.bg(t.hover))
+            .on_click(() => exec("open", [x.url]).catch(() => {}))
+            .child(div().flex_none().text_color(t.accent ?? t.ansi4).child("↗"))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(x.title || "Artefact"))
+            .child(div().flex_none().text_color(t.dim).child("artefact"))))
+          .children(outside.files.map(([f, c], k) => h_flex().id(`sd-out-f-${k}`).gap(8).items_center().px(10).py(4).rounded(6).cursor_pointer().text_size(11.5)
+            .hover((h) => h.bg(t.hover)).tooltip(f)
+            .on_click(() => exec("open", ["-R", f]).catch(() => {}))
+            .child(div().flex_none().font_family(mono).text_color(t.muted).child(f.split("/").pop()))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(f.replace(home(), "~").split("/").slice(0, -1).join("/")))
+            .child(div().flex_none().text_color(t.ansi2).child(`+${c.add}`))
+            .child(div().flex_none().text_color(t.ansi1).child(`−${c.del}`))))));
+    col = col
+        // The session at a glance: each of your prompts with how its answer began (the status
+        // line), newest first; a click opens reading mode at that prompt.
+        .when(index.length > 1, (e) => e.child(v_flex().gap(2)
+          .child(h_flex().id("sd-idx-fold").gap(6).items_center().cursor_pointer()
+            .on_click((_e, cx) => { this.indexShown = !this.indexShown; cx.notify(); })
+            .child(label(`SESSION · ${index.length}`))
+            .child(svg(`mods/workspace-chrome/chevron-${this.indexShown ? "down" : "right"}.svg`).size(10).text_color(t.dim)))
+          .when(Boolean(this.indexShown), (el) => el.children(index.map((x, k) => v_flex().id(`sd-idx-${k}`).gap(1).px(10).py(5).rounded(6).cursor_pointer()
+            .hover((h) => h.bg(t.hover))
+            .on_click(() => openOverlay({ mod: "claude-reading", kind: "dialog", width: 0.92, height: 0.92, props: { terminal: this.terminal(), jumpTo: x.id } }))
+            .child(div().text_size(12).text_color(t.foreground).truncate().child(x.ask))
+            .when(Boolean(x.said), (y) => y.child(div().text_size(11.5).truncate()
+              .text_color(x.mark === "✓" ? t.ansi2 : x.mark === "⚠" ? t.working : x.mark === "✗" ? t.ansi1 : t.dim).child(x.said))))))));
     col = col
         // Files changed in this request
         .when(files.size > 0, (e) => e.child(v_flex().gap(4)
@@ -1861,6 +1937,12 @@ export default class ClaudeReader extends View {
     const t = theme();
     const p = this.pane();
     const st = this.st;
+    // Opened from the side panel's session list: go to that prompt once the chat is read.
+    if (props()?.overlay && props()?.jumpTo && !this.jumpedTo && this.entries?.some((x) => x.id === props().jumpTo)) {
+      this.jumpedTo = true;
+      this.follow = false;
+      this.jumpTo(props().jumpTo);
+    }
     // A jump asked from the side pane, for this session's chat.
     const jump = shared(JUMP_KEY);
     if (jump && !props()?.overlay && jump.terminal === props()?.terminal && jump.at !== this.jumpSeen && Date.now() - jump.at < 3000 && (props()?.part ?? "both") !== "side") {
