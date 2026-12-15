@@ -1408,8 +1408,11 @@ export default class ClaudeReader extends View {
   // the count, and the rows inside the same card once opened.
   fold(t, id, title, count, shown, toggle, rows) {
     return v_flex().min_w(0).rounded(8).border_1().border_color(t.border).overflow_hidden()
+      // GPUI does not clip a child's fill to the card's rounded corners, so the header rounds its
+      // own (the top two when open) and the rows keep no fill of their own.
       .child(h_flex().id(`${id}-head`).gap(8).items_center().px(10).h(30).cursor_pointer()
-        .when(shown, (x) => x.bg(t.raised)).hover((h) => h.bg(t.hover))
+        .when(shown, (x) => x.rounded_tl(7).rounded_tr(7).bg(t.raised)).when(!shown, (x) => x.rounded(7))
+        .hover((h) => h.bg(t.hover))
         .on_click((_e, cx) => { toggle(); cx.notify(); })
         .child(div().text_size(11.5).font_medium().text_color(t.muted).child(title))
         .child(div().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).child(String(count)))
@@ -1566,7 +1569,6 @@ export default class ClaudeReader extends View {
               const st = p.state ?? "OPEN";
               const tone = st === "MERGED" ? t.ansi5 ?? t.accent : st === "CLOSED" ? t.ansi1 : t.ansi2;
               return v_flex().id(`sd-pr-m-${k}`).gap(3).px(10).py(7).cursor_pointer().min_w(0)
-                .hover((h) => h.bg(t.hover))
                 .on_click(() => exec("open", [p.url]).catch(() => {}))
                 .child(h_flex().gap(6).items_center().min_w(0)
                   .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
