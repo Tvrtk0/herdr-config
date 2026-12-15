@@ -30,6 +30,8 @@ async function bridged(terminal) {
 const JUMP_KEY = "claude-reader.jump";
 
 const alpha = (c, a) => (c.length === 9 ? c.slice(0, 7) : c) + a;
+// How long ago, in the side panel's words: "now", "12m", "3h", "2d".
+const ago = (at) => { const m = Math.floor((Date.now() - (at ?? Date.now())) / 60000); return m < 1 ? "now" : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`; };
 
 // How much of the transcript's end is read at first; "Ranije" reads more.
 const FIRST_BYTES = 8000000;
@@ -102,6 +104,17 @@ def change(name, i):
 import re
 
 agent_by_id = {}
+# The pull requests the session touches, by the links Claude writes and the gh calls it makes
+# with a repo named: the latest mention last.
+prs = {}
+PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+PR_CMD = re.compile(r"\bgh pr \w+ (\d+)\b.*?(?:-R|--repo)[ =]([\w.-]+/[\w.-]+)|\bgh pr \w+ (?:-R|--repo)[ =]([\w.-]+/[\w.-]+) (\d+)")
+def note_prs(text, at):
+    for m in PR_URL.finditer(text or ""):
+        prs[(m.group(1), int(m.group(2)))] = at
+    for m in PR_CMD.finditer(text or ""):
+        repo, n = (m.group(2), m.group(1)) if m.group(1) else (m.group(3), m.group(4))
+        prs[(repo, int(n))] = at
 for line in lines:
     try: r = json.loads(line)
     except Exception: continue
@@ -177,6 +190,7 @@ for line in lines:
             if not isinstance(x, dict): continue
             if x.get("type") == "text" and x.get("text", "").strip():
                 out.append({"k": "text", "id": f"{uid}-{j}", "text": x["text"]})
+                note_prs(x["text"], r.get("timestamp") or "")
             elif x.get("type") == "tool_use":
                 item = {"name": x.get("name", "tool"), "what": what(x.get("name"), x.get("input")), "turn": turn, "began": r.get("timestamp")}
                 ch = change(x.get("name"), x.get("input"))
@@ -188,12 +202,13 @@ for line in lines:
                     item["bg"] = bool(ai.get("run_in_background"))
                     item["model"] = ai.get("model")
                 items_by_id[x.get("id")] = item
+                if x.get("name") == "Bash": note_prs(str((x.get("input") or {}).get("command", "")), r.get("timestamp") or "")
                 steps.append(item)
                 used.append((x.get("id"), x.get("name"), x.get("input")))
                 if out and out[-1]["k"] == "tools": out[-1]["items"].append(item)
                 else: out.append({"k": "tools", "id": f"{uid}-{j}", "items": [item]})
 pending = [{"name": n, "what": what(n, i), "input": i if n == "AskUserQuestion" else None} for (tid, n, i) in used[-8:] if tid not in done]
-print(json.dumps({"entries": out[-400:], "partial": size > want, "size": size, "pending": pending, "askedAt": asked_at, "spokeAt": spoke_at, "steps": steps[-400:], "turns": {str(k): v for k, v in turn_text.items()}, "turn": turn}))
+print(json.dumps({"entries": out[-400:], "partial": size > want, "size": size, "pending": pending, "askedAt": asked_at, "spokeAt": spoke_at, "steps": steps[-400:], "turns": {str(k): v for k, v in turn_text.items()}, "turn": turn, "prs": [{"repo": k[0], "n": k[1]} for k, _ in sorted(prs.items(), key=lambda kv: kv[1])][-6:]}))
 `;
 
 // Prose and fenced code apart, so each code block can carry a copy button.
@@ -242,6 +257,72 @@ function pieces(text) {
     flush();
   }
   return split.filter((p) => p.text.trim());
+}
+
+// Reading mode draws an answer the way an artefact page does: sections as cards, tables as a
+// grid, notes as callouts, a status alone in a table cell as a pill. TextView still draws the
+// words inside each block; it has no styling of its own to reach.
+const STATUS = [
+  [/^(ok|da|yes|done|gotovo|prošao|prošla|passed|success|merged|spojen[oa]?|clean|mergeable|zelen[oa]?|✓)$/i, "ok"],
+  [/^(open|otvoren[oa]?|pending|čeka|u tijeku|running|wip|draft|unstable|unknown|nije provjereno|djelomično)$/i, "warn"],
+  [/^(ne|no|failed|pao|pala|blocked|blokiran[oa]?|dirty|conflicting|konflikt|nedostaje|✗)$/i, "bad"],
+];
+const plainMd = (s) => (s ?? "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*\x60_]/g, "").trim();
+function statusOf(cell) {
+  const s = plainMd(cell);
+  if (!s || s.length > 24) return null;
+  for (const [re, k] of STATUS) if (re.test(s)) return k;
+  return null;
+}
+function cellsOf(line) {
+  const s = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const out = [];
+  let cur = "", tick = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\" && s[i + 1] === "|") { cur += "|"; i++; continue; }
+    if (c === "\x60") tick = !tick;
+    if (c === "|" && !tick) { out.push(cur.trim()); cur = ""; continue; }
+    cur += c;
+  }
+  out.push(cur.trim());
+  return out;
+}
+const CALLOUT = /^\s*(?:\*\*)?(Napomena|Pazi|Upozorenje|Oprez|Note|Warning|Heads up)\b/i;
+function blocksOf(text) {
+  const out = [];
+  let prose = [];
+  const flush = () => {
+    const joined = prose.join("\n");
+    prose = [];
+    if (!joined.trim()) return;
+    let keep = [];
+    for (const para of joined.split(/\n[ \t]*\n/)) {
+      const m = CALLOUT.exec(para);
+      if (!m) { keep.push(para); continue; }
+      if (keep.join("").trim()) out.push({ k: "prose", text: keep.join("\n\n") });
+      keep = [];
+      out.push({ k: "callout", text: para.trim(), tone: /Napomena|Note/i.test(m[1]) ? "note" : "warn" });
+    }
+    if (keep.join("").trim()) out.push({ k: "prose", text: keep.join("\n\n") });
+  };
+  const lines = text.split("\n");
+  const row = (l) => /^\s*\|.*\|\s*$/.test(l ?? "");
+  for (let i = 0; i < lines.length; i++) {
+    const h = /^(#{1,4})\s+(.*?)\s*#*\s*$/.exec(lines[i]);
+    if (h) { flush(); out.push({ k: "head", level: h[1].length, text: h[2] }); continue; }
+    if (row(lines[i]) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? "")) {
+      flush();
+      const head = cellsOf(lines[i]), rows = [];
+      for (i += 2; row(lines[i]); i++) rows.push(cellsOf(lines[i]));
+      i--;
+      out.push({ k: "table", head, rows });
+      continue;
+    }
+    prose.push(lines[i]);
+  }
+  flush();
+  return out;
 }
 
 // Things worth copying out of the conversation: links (GitHub PRs and commits named as such),
@@ -533,6 +614,14 @@ export default class ClaudeReader extends View {
     cx.timer.every(1000, (cx) => { if (this.inView() && this.pane()?.status === "working") cx.notify(); });
     // The session can change (/clear, a resume): find it again now and then.
     cx.timer.every(30000, (cx) => { if (!this.inView()) return; this.file = null; this.poll(cx); });
+    // The PRs' checks and reviews move on their own; ask GitHub again every minute and a half.
+    cx.timer.every(90000, (cx) => { if (this.inView() && this.prRefs?.length) this.loadPrs(cx); });
+    // review-prs and my-agents publish on their own time; draw again when what they say moves.
+    cx.timer.every(3000, (cx) => {
+      if (!this.inView()) return;
+      const sig = JSON.stringify([shared("agents.prs")?.[this.terminal()] ?? null, shared("review.own")?.at ?? 0, shared("review.feed")?.at ?? 0]);
+      if (sig !== this.prSig) { this.prSig = sig; cx.notify(); }
+    });
     this.poll(cx);
     // Pictures copied out of transcripts: anything untouched for three days goes; a picture
     // still in view is written again on the next read.
@@ -546,6 +635,55 @@ export default class ClaudeReader extends View {
 
   // In view: an overlay, or a pane in the tab in front. Herdr keeps hidden copies running, so
   // their timers ask this before doing any work.
+  // GitHub's PR data has one owner, review-prs: it publishes your open PRs ("review.own") and
+  // those asking for your review ("review.feed"), and my-agents joins them to the sessions
+  // ("agents.prs"). This asks GitHub only for a PR the session names that neither carries (a
+  // merged one, someone else's), in the same shape, every minute and a half.
+  loadPrs(cx) {
+    const pool = new Set(this.prPool().map((p) => `${p.repo}#${p.number}`));
+    const refs = (this.prRefs ?? []).filter((r) => !pool.has(`${r.repo}#${r.n}`));
+    if (!refs.length) return;
+    const query = `query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
+      number title url state isDraft mergeStateStatus headRefName additions deletions changedFiles
+      commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+      latestReviews(first:20){nodes{state}}
+      reviewThreads(first:100){nodes{isResolved}}}}}`;
+    cx.spawn(async (cx) => {
+      const got = await Promise.all(refs.map(async ({ repo, n }) => {
+        const [owner, name] = repo.split("/");
+        const r = await exec("gh", ["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `n=${n}`]).catch(() => null);
+        try {
+          const pr = JSON.parse(r.stdout).data.repository.pullRequest;
+          return {
+            repo, number: n, title: pr.title, url: pr.url, state: pr.state, draft: pr.isDraft,
+            merge: pr.mergeStateStatus, headRefName: pr.headRefName, add: pr.additions, del: pr.deletions, files: pr.changedFiles,
+            ci: pr.commits.nodes[0]?.commit.statusCheckRollup?.state ?? null,
+            approvals: pr.latestReviews.nodes.filter((x) => x.state === "APPROVED").length,
+            changes: pr.latestReviews.nodes.filter((x) => x.state === "CHANGES_REQUESTED").length,
+            openThreads: pr.reviewThreads.nodes.filter((x) => !x.isResolved).length,
+          };
+        } catch { return { repo, number: n, error: true }; }
+      }));
+      this.prExtra = Object.fromEntries(got.map((p) => [`${p.repo}#${p.number}`, p]));
+      cx.notify();
+    });
+  }
+
+  prPool() {
+    return [...(shared("review.own")?.prs ?? []), ...(shared("review.feed")?.prs ?? [])];
+  }
+
+  // The session's PRs: those my-agents joined to it (it made them, or works on their branch),
+  // then those it named, newest mention first; and its pushed branches with no PR yet.
+  sessionPrs() {
+    const joined = shared("agents.prs")?.[this.terminal()] ?? null;
+    const pool = new Map(this.prPool().map((p) => [`${p.repo}#${p.number}`, p]));
+    const own = joined?.prs ?? [];
+    const named = [...(this.prRefs ?? [])].reverse().map((r) => `${r.repo}#${r.n}`).filter((k) => !own.includes(k));
+    const find = (k) => pool.get(k) ?? this.prExtra?.[k] ?? null;
+    return { prs: own.map(find).filter(Boolean), mentioned: named.slice(0, 6).map(find).filter(Boolean), branches: joined?.branches ?? [] };
+  }
+
   inView() {
     // Nothing is seen while the window is hidden or minimised.
     if (window()?.visible === false) return false;
@@ -625,6 +763,8 @@ export default class ClaudeReader extends View {
               this.steps = got.steps ?? [];
               this.turnText = got.turns ?? {};
               this.turnNow = got.turn ?? 0;
+              const prKey = JSON.stringify(got.prs ?? []);
+              if (prKey !== this.prKey) { this.prKey = prKey; this.prRefs = got.prs ?? []; this.loadPrs(cx); }
               this.askedAt = got.askedAt ? Date.parse(got.askedAt) : null;
               // The plan Claude keeps for this request (the plan-steps mod writes it).
               this.plan = JSON.parse((await readTextFile(`${home()}/.claude/state/plan/${this.terminal()}.json`)) ?? "null");
@@ -781,11 +921,132 @@ export default class ClaudeReader extends View {
     cx.timer.after(1500, (cx) => { if (this.copied === key) { this.copied = null; cx.notify(); } });
   }
 
+  // The chat as reading mode draws it. A turn (what follows one prompt) keeps its last text as
+  // the answer; the rest (lines said between tools, the tools' pictures) is the work behind it
+  // and folds into one row, open while the turn is still running or when asked.
+  visible(status) {
+    const E = this.entries;
+    const out = [];
+    const picsOf = (x) => (x.items ?? []).reduce((n, i) => n + (i.images ?? []).length, 0);
+    const lastRun = (() => { let k = E.length; while (k > 0 && E[k - 1].k !== "you") k--; return k; })();
+    for (let k = 0; k < E.length;) {
+      if (E[k].k === "you") { out.push(E[k]); k++; continue; }
+      let end = k;
+      while (end < E.length && E[end].k !== "you") end++;
+      const run = E.slice(k, end);
+      const fin = run.findLastIndex((x) => x.k === "text");
+      const keep = (x, i) => i === fin || x.k === "cmd" || x.k === "note";
+      const work = run.filter((x, i) => !keep(x, i) && (x.k === "text" || picsOf(x) > 0));
+      const live = k === lastRun && status === "working";
+      const open = live || (this.openWork ??= new Set()).has(run[0].id);
+      if (work.length && !live) out.push({ k: "process", id: `proc-${run[0].id}`, key: run[0].id, open,
+        notes: work.filter((x) => x.k === "text").length, pics: work.reduce((n, x) => n + picsOf(x), 0) });
+      run.forEach((x, i) => { if (keep(x, i) || (open && work.includes(x))) out.push(x); });
+      k = end;
+    }
+    return out;
+  }
+
+  processRow(x, t) {
+    const bits = [x.notes ? `${x.notes} ${x.notes === 1 ? "update" : "updates"}` : "", x.pics ? `${x.pics} ${x.pics === 1 ? "picture" : "pictures"}` : ""].filter(Boolean);
+    return h_flex().w_full().child(h_flex().id(`rd-proc-${x.key}`).gap(8).items_center().px(10).h(28).rounded(8)
+      .border_1().border_color(alpha(t.foreground, "12")).text_size(12).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.text_color(t.muted).bg(alpha(t.foreground, "08")))
+      .on_click((_e, cx) => { x.open ? this.openWork.delete(x.key) : this.openWork.add(x.key); cx.notify(); })
+      .child(svg(`mods/workspace-chrome/chevron-${x.open ? "down" : "right"}.svg`).size(11).text_color(t.dim))
+      .child(div().text_color(t.muted).child("Process"))
+      .children(bits.map((b) => div().child(`· ${b}`))));
+  }
+
+  // An answer in reading mode: one card per section (a heading at the answer's top level starts
+  // one), the text before the first heading a card of its own.
+  page(x, t) {
+    const link = (v) => v.on_link_click((url) => exec("open", [url]).catch(() => {}));
+    const md = (id, text) => link(TextView.markdown(id, text).selectable(true));
+    const items = [];
+    for (const p of pieces(x.text)) {
+      if (p.code || p.quote) items.push({ k: p.code ? "code" : "quote", p });
+      else items.push(...blocksOf(p.text));
+    }
+    // A short line Claude says between tool calls ("Reading the file…") is not an answer: it
+    // stays a quiet line, and only the turn's last text, or one with structure, gets a card.
+    const k = this.entries.findIndex((e) => e.id === x.id);
+    const later = k >= 0 ? this.entries.slice(k + 1) : [];
+    const end = later.findIndex((e) => e.k === "you");
+    const last = !(end < 0 ? later : later.slice(0, end)).some((e) => e.k === "text");
+    if (!last && items.every((b) => b.k === "prose") && x.text.length < 400 && !/\n\s*\S/.test(x.text.trim())) {
+      return div().w_full().px(4).text_size(14).line_height(1.6).opacity(0.6).child(md(`rd-${x.id}-q`, x.text.trim()));
+    }
+    const levels = items.filter((b) => b.k === "head" && b.level <= 3).map((b) => b.level);
+    const top = levels.length ? Math.min(...levels) : 0;
+    const sections = [{ head: null, items: [] }];
+    for (const b of items) {
+      if (b.k === "head" && b.level <= top) sections.push({ head: b, items: [] });
+      else sections.at(-1).items.push(b);
+    }
+    if (!sections[0].items.length) sections.shift();
+
+    const line = alpha(t.foreground, "14");
+    const toneOf = (tone) => (tone === "warn" ? t.ansi3 : t.accent);
+    const pillOf = (k) => (k === "ok" ? t.ansi2 : k === "warn" ? t.ansi3 : t.ansi1);
+    const title = (b, key) => {
+      const m = /^(\d{1,2})[.)·:]?\s+(.+)$/.exec(b.text);
+      const words = (m ? m[2] : b.text).replace(/\*\*/g, "");
+      return h_flex().w_full().gap(10).items_center()
+        .when(Boolean(m), (e) => e.child(div().flex_none().w(26).h(26).rounded(13).flex().items_center().justify_center()
+          .bg(alpha(t.accent, "2e")).text_color(t.accent).text_size(13).font_bold().child(m[1])))
+        .child(div().flex_1().min_w(0).text_size(b.level === 1 ? 21 : 18).line_height(1.3).child(md(`rd-h-${key}`, `**${words}**`)));
+    };
+    const sub = (b, key) => b.level >= 4
+      ? div().pt(2).text_size(11).font_semibold().text_color(t.muted).child(plainMd(b.text).toUpperCase())
+      : div().pt(6).text_size(16).line_height(1.35).child(md(`rd-h-${key}`, `**${b.text.replace(/\*\*/g, "")}**`));
+    const callout = (text, tone, key, copy) => div().w_full().relative()
+      .child(div().w_full().rounded(8).border_l(3).border_color(toneOf(tone)).bg(alpha(toneOf(tone), "16")).px(14).py(10)
+        .when(Boolean(copy), (e) => e.pr(80)).child(md(`rd-${key}`, text)))
+      .when(Boolean(copy), (e) => e.child(this.copyButton(`rd-copy-${key}`, copy, key, t, true)));
+    const table = (b, key) => {
+      const n = Math.max(b.head.length, ...b.rows.map((r) => r.length));
+      const all = [b.head, ...b.rows];
+      const w = Array.from({ length: n }, (_, c) => Math.min(48, Math.max(6, ...all.map((r) => plainMd(r[c]).length))));
+      // A column never narrower than its longest word, so a hash or a branch name stays whole.
+      const longest = (s) => Math.max(0, ...plainMd(s).split(/\s+/).map((w) => w.length));
+      const word = Array.from({ length: n }, (_, c) => Math.max(longest(b.head[c]) * 7 + 20, Math.min(20, Math.max(3, ...b.rows.map((r) => longest(r[c])))) * 9.2 + 24));
+      const cell = (c, inner) => div().flex_grow(w[c]).flex_basis(0).min_w(word[c]).px(10).child(inner);
+      return v_flex().w_full()
+        .child(h_flex().w_full().items_end().pb(7).border_b(1).border_color(t.border)
+          .children(Array.from({ length: n }, (_, c) => cell(c, div().text_size(11).font_semibold().text_color(t.muted).child(plainMd(b.head[c]).toUpperCase())))))
+        .children(b.rows.map((r, i) => h_flex().w_full().items_start().py(9)
+          .when(i < b.rows.length - 1, (e) => e.border_b(1).border_color(line))
+          .children(Array.from({ length: n }, (_, c) => {
+            const s = statusOf(r[c]);
+            return cell(c, s
+              ? h_flex().child(div().px(9).h(21).flex().items_center().rounded(11).text_size(12).font_semibold()
+                .bg(alpha(pillOf(s), "24")).text_color(pillOf(s)).child(plainMd(r[c])))
+              : div().text_size(14.5).line_height(1.5).child(md(`rd-tc-${key}-${i}-${c}`, r[c] || " ")));
+          }))));
+    };
+    const block = (b, key) => {
+      if (b.k === "head") return sub(b, key);
+      if (b.k === "table") return table(b, key);
+      if (b.k === "callout") return callout(b.text, b.tone, key);
+      if (b.k === "quote") return callout(b.p.text.replace(/^\s*>\s?/gm, ""), CALLOUT.test(b.p.body) && !/^\s*(\*\*)?(Napomena|Note)/i.test(b.p.body) ? "warn" : "note", key, b.p.body);
+      if (b.k === "code") return div().w_full().relative()
+        .child(b.p.lang ? this.codeView(key, b.p, t) : md(`rd-${key}`, b.p.text))
+        .child(this.copyButton(`rd-copy-${key}`, b.p.body, key, t, true));
+      return div().w_full().child(md(`rd-${key}`, b.text));
+    };
+    return v_flex().w_full().gap(16).text_size(15.5).line_height(1.65).text_color(t.foreground)
+      .children(sections.map((s, si) => v_flex().w_full().gap(14).px(22).pt(18).pb(20).rounded(12)
+        .border_1().border_color(line).bg(alpha(t.foreground, "07"))
+        .when(Boolean(s.head), (e) => e.child(title(s.head, `${x.id}-${si}`)))
+        .children(s.items.map((b, i) => block(b, `${x.id}-${si}-${i}`)))))
+      .when(Boolean(x.text?.trim()), (e) => e.child(h_flex().justify_end().child(this.copyButton(`rd-copyall-${x.id}`, plainOf(x.text), `all-${x.id}`, t, false, "Copy answer"))));
+  }
+
   text(x, t) {
     const link = (v) => v.on_link_click((url) => exec("open", [url]).catch(() => {}));
-    // Reading mode reads like a page: taller lines, more air between parts, and each heading
-    // starts a block of its own with room above it.
     const page = Boolean(props()?.overlay);
+    if (page) return this.page(x, t);
     const parts = page
       ? pieces(x.text).flatMap((p) => p.code || p.quote ? [p] : p.text.split(/\n(?=#{1,4} )/).map((text) => ({ code: false, text, head: /^#{1,4} /.test(text) })))
       : pieces(x.text);
@@ -867,9 +1128,9 @@ export default class ClaudeReader extends View {
   // Scrolls the chat so an entry sits near the top: the measured heights above it, the gaps
   // between entries and the page's top padding.
   jumpTo(id) {
-    const GAP = 24;
+    const GAP = props()?.overlay ? 32 : 24;
     let y = 22 + (this.partial ? 26 + GAP : 0);
-    for (const x of this.entries) {
+    for (const x of this.list ?? this.entries) {
       if (x.id === id) break;
       y += (this.heights[x.id] ?? 0) + GAP;
     }
@@ -904,9 +1165,9 @@ export default class ClaudeReader extends View {
   // Where an entry starts in the chat: the measured heights above it, the gaps between entries
   // and the page's top padding (as jumpTo).
   topOf(id) {
-    const GAP = 24;
+    const GAP = props()?.overlay ? 32 : 24;
     let y = 22 + (this.partial ? 26 + GAP : 0);
-    for (const x of this.entries) {
+    for (const x of this.list ?? this.entries) {
       if (x.id === id) break;
       y += (this.heights[x.id] ?? 0) + GAP;
     }
@@ -948,6 +1209,17 @@ export default class ClaudeReader extends View {
   // of what was done, whether it was tested, what is left for you and the files changed.
   // Without a plan (a short request) the turn's tools stand in for it.
   // Hands a next step to plan-steps in Claude Code, which puts it in the prompt (never sends).
+  // Marks an open item done: Herdr writes the ids, plan-steps in Claude Code closes them (as it
+  // takes a picked next step). Hidden here at once.
+  closeOpen(id, cx) {
+    const t = this.terminal();
+    if (!t) return;
+    (this.closing ??= new Set()).add(id);
+    const path = `${appHome()}/data/open-done/${t}.json`;
+    exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1"', "sh", path, JSON.stringify({ ids: [...this.closing], at: Date.now() })]).catch(() => {});
+    cx.notify();
+  }
+
   pickNext(text, cx) {
     const t = this.terminal();
     if (!t) return;
@@ -1065,6 +1337,46 @@ export default class ClaudeReader extends View {
         .child(div().font_semibold().text_color(ins ? t.working : on ? t.muted : t.dim).child(ins ? "INSERT" : on ? "NORMAL" : "not focused")));
   }
 
+  // One PR, in more detail than the left sidebar's dot: state and title, its place in a stack,
+  // the size of the change, then what stands between it and the merge: checks, GitHub's merge
+  // state, reviews, and the threads and comments waiting on you.
+  prRow(p, k, t) {
+    const chip = (text, tone) => div().px(6).h(18).flex().items_center().rounded(5).bg(alpha(tone, "1f")).text_size(10.5).text_color(tone).child(text);
+    if (p.error) return h_flex().id(`sd-pr-${k}`).gap(8).px(10).py(6).text_size(12).text_color(t.dim).child(`#${p.number} · GitHub did not answer`);
+    const state = p.state ?? "OPEN";
+    const open = state === "OPEN";
+    const tone = state === "MERGED" ? t.ansi5 ?? t.accent : state === "CLOSED" ? t.ansi1 : p.draft ? t.dim : t.ansi2;
+    const checks = { SUCCESS: ["Checks ✓", t.ansi2], FAILURE: ["Checks ✗", t.ansi1], ERROR: ["Checks ✗", t.ansi1], PENDING: ["Checks running", t.working], EXPECTED: ["Checks waiting", t.working] }[p.ci];
+    const merge = {
+      CLEAN: ["Ready to merge", t.ansi2], HAS_HOOKS: ["Ready to merge", t.ansi2], BLOCKED: ["Blocked", t.blocked],
+      BEHIND: ["Behind base, rebase", t.blocked], DIRTY: ["Conflicts", t.ansi1], UNSTABLE: ["Checks not green", t.working],
+    }[p.merge];
+    const waiting = (p.todoThreads ?? p.openThreads ?? 0) + (p.topOpen ?? 0);
+    const replied = p.repliedThreads ?? 0;
+    return v_flex().id(`sd-pr-${k}`).gap(6).px(10).py(8).rounded(8).cursor_pointer()
+      .border_1().border_color(t.border).bg(open ? t.raised : alpha(t.foreground, "05"))
+      .hover((x) => x.bg(t.hover))
+      .on_click(() => exec("open", [p.url]).catch(() => {}))
+      .child(h_flex().gap(8).items_center().min_w(0)
+        .child(div().flex_none().size(7).rounded(4).bg(tone))
+        .child(div().flex_none().text_size(12).font_semibold().text_color(open ? t.foreground : t.muted).child(`#${p.number}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(open ? t.foreground : t.dim).child(p.title ?? "")))
+      .child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
+        .when(Boolean(p.stack), (x) => x.child(div().child(`stack ${p.stack.at + 1}/${p.stack.of}`)))
+        .when(p.add != null, (x) => x.child(div().text_color(t.ansi2).child(`+${p.add}`)).child(div().text_color(t.ansi1).child(`−${p.del}`)))
+        .when(Boolean(p.files), (x) => x.child(div().child(`${p.files} files`)))
+        .when(Boolean(p.headRefName), (x) => x.child(div().min_w(0).truncate().font_family(settings().font_family ?? "JetBrains Mono").child(p.headRefName))))
+      .child(h_flex().gap(5).flex_wrap()
+        .when(!open, (x) => x.child(chip(state === "MERGED" ? "Merged" : "Closed", tone)))
+        .when(open && p.draft, (x) => x.child(chip("Draft", t.dim)))
+        .when(open && Boolean(checks), (x) => x.child(chip(checks[0], checks[1])))
+        .when(open && Boolean(merge), (x) => x.child(chip(merge[0], merge[1])))
+        .when(open && p.approvals > 0, (x) => x.child(chip(`${p.approvals} approved`, t.ansi2)))
+        .when(open && p.changes > 0, (x) => x.child(chip(`${p.changes} changes requested`, t.ansi1)))
+        .when(open && waiting > 0, (x) => x.child(chip(`${waiting} waiting on you`, t.blocked)))
+        .when(open && replied > 0, (x) => x.child(chip(`${replied} replied, not resolved`, t.dim))));
+  }
+
   side(t, status, alone = false) {
     const asked = this.askedAt ?? 0;
     const plan = this.plan ?? {};
@@ -1109,7 +1421,7 @@ export default class ClaudeReader extends View {
     for (const x of [...this.entries].reverse()) { if (x.k === "you") break; if (x.k === "text") { said = x.text; break; } }
     const lead = status === "blocked" ? "Waiting for your answer or permission in the terminal."
       : working && active ? active.title
-      // Finished with a wrap-up: the Done card below says it, so the state card stays one line.
+      // Finished with a wrap-up: the answer in the terminal says it, so the state card stays one line.
       : wrap ? null
       : sentence(said);
     const mono = settings().font_family ?? "JetBrains Mono";
@@ -1124,32 +1436,14 @@ export default class ClaudeReader extends View {
       return end > 60 ? cut.slice(0, end + 1) : cut.slice(0, cut.lastIndexOf(" ")).replace(/[,;:]$/, "") + "…";
     }
 
-    const stepRow = (x, k) => {
-      const on = x.status === "active";
-      const icon = x.status === "done" ? div().text_color(t.ansi2).child("✓")
-        : x.status === "failed" ? div().text_color(t.ansi1).child("✗")
-        : on && working ? svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)
-        : on ? div().size(7).mt(4).rounded(4).bg(t.working)
-        : div().size(7).mt(4).rounded(4).border_1().border_color(t.dim);
-      return h_flex().id(`sd-st-${k}`).gap(10).items_start().px(10).py(7).rounded(8)
-        .when(on, (e) => e.bg(alpha(t.working, "14")))
-        .child(div().flex_none().w(12).pt(1).flex().justify_center().child(icon))
-        .child(v_flex().flex_1().min_w(0).gap(2)
-          .child(div().text_size(12.5).text_color(on ? t.foreground : x.status === "pending" ? t.dim : t.muted).when(on, (e) => e.font_medium()).child(x.title ?? ""))
-          .when(Boolean(x.result) && x.status !== "pending", (e) => e.child(div().text_size(11.5).text_color(x.status === "failed" ? t.ansi1 : t.dim).child(x.result)))
-          .when(on && Boolean(nowTool), (e) => e.child(h_flex().gap(6).min_w(0).text_size(11).text_color(t.dim)
-            .child(div().flex_none().text_color(t.working).child(nowTool.name))
-            .child(div().min_w(0).truncate().child(nowTool.what ?? "")))));
-    };
-
-    const testedChip = (w) => {
-      const m = { yes: [t.ansi2, "Tested"], failed: [t.ansi1, "Tests failed"], no: [t.working, "Not tested"], "n/a": [t.dim, "No tests"] }[w.tested] ?? [t.dim, "?"];
-      return h_flex().gap(6).items_center().px(8).h(22).rounded(11).bg(alpha(m[0], "1f")).text_size(11).text_color(m[0])
-        .child(div().size(6).rounded(3).bg(m[0]))
-        .child(div().child(w.testedHow ? `${m[1]} · ${w.testedHow}` : m[1]));
-    };
-
+    const work = this.sessionPrs();
+    // Open items, less those you just marked Done (until plan-steps writes the file again).
+    const open = (this.plan?.open ?? []).filter((x) => !this.closing?.has(x.id));
+    const done = this.plan?.done ?? [];
     // Built a section at a time: QuickJS refuses one chain this long.
+    // The plan, the turn's tools and the Done card (done, tested, for you, next) are drawn in
+    // the Claude terminal now (process-fold), so the side keeps where things stand and what
+    // runs on: the state, what waits on you, queued prompts, agents and files.
     let col = v_flex().p(16).gap(18);
     col = col
         // Where it stands
@@ -1164,6 +1458,61 @@ export default class ClaudeReader extends View {
             .on_size_change((size, cx) => { if (Math.abs(size.width - (this.barW ?? 0)) >= 1) { this.barW = size.width; cx.notify(); } })
             .child(div().h_full().rounded(2).bg(stateColor).w(Math.max(4, Math.round((this.barW ?? 300) * doneN / steps.length))))))
           .when(Boolean(lead), (e) => e.child(div().text_size(12.5).text_color(t.foreground).child(lead))));
+    col = col
+        // The pull requests this session touches, as GitHub has them now, and branches it pushed
+        // that wait for one
+        .when(Boolean(work.prs.length || work.branches.length || work.mentioned.length), (e) => e.child(v_flex().gap(6)
+          .child(label(`PULL REQUESTS · ${work.prs.length}`))
+          .children(work.prs.map((p, k) => this.prRow(p, k, t)))
+          // Other PRs the session named (someone else's, a merged one): one folded line, then
+          // a line each, so they never take the panel.
+          .when(work.mentioned.length > 0, (el) => el.child(h_flex().id("sd-pr-more").gap(6).items_center().px(10).py(3).rounded(6).cursor_pointer()
+            .hover((h) => h.bg(t.hover))
+            .on_click((_e, cx) => { this.mentionedShown = !this.mentionedShown; cx.notify(); })
+            .child(svg(`mods/workspace-chrome/chevron-${this.mentionedShown ? "down" : "right"}.svg`).size(10).text_color(t.dim))
+            .child(div().text_size(11).text_color(t.dim).child(`Also mentioned · ${work.mentioned.length}`))))
+          .when(work.mentioned.length > 0 && Boolean(this.mentionedShown), (el) => el.children(work.mentioned.map((p, k) => {
+            const st = p.state ?? "OPEN";
+            const tone = st === "MERGED" ? t.ansi5 ?? t.accent : st === "CLOSED" ? t.ansi1 : t.ansi2;
+            return h_flex().id(`sd-pr-m-${k}`).gap(8).items_center().px(10).py(3).rounded(6).cursor_pointer().min_w(0)
+              .hover((h) => h.bg(t.hover))
+              .on_click(() => exec("open", [p.url]).catch(() => {}))
+              .child(div().flex_none().size(6).rounded(3).bg(tone))
+              .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`#${p.number}`))
+              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(p.title ?? ""))
+              .child(div().flex_none().text_size(10.5).text_color(t.dim).child(st === "OPEN" ? (p.repo ?? "").split("/").pop() : st.toLowerCase()));
+          })))
+          .children(work.branches.map((b, k) => h_flex().id(`sd-br-${k}`).gap(8).items_center().px(10).py(6).rounded(8)
+            .border_1().border_color(t.border).text_size(12)
+            .child(div().flex_none().size(7).rounded(4).border_1().border_color(t.dim))
+            .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.muted).child(b.branch))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child("pushed, no PR"))))));
+    col = col
+        // What stays open across requests (plan-steps' open_items): unverified work, a deploy not
+        // confirmed, something owed to you, a decision of yours. Done closes one from here, and
+        // the closed ones fold into a line under it.
+        .when(open.length > 0 || done.length > 0, (e) => e.child(v_flex().gap(4)
+          .child(label(`OPEN · ${open.length}`))
+          .children(open.map((x, k) => h_flex().id(`sd-open-${k}`).gap(10).items_start().px(10).py(6).rounded(8)
+            .border_1().border_color(alpha(t.blocked, "40")).bg(alpha(t.blocked, "0d"))
+            .child(div().flex_none().size(7).mt(5).rounded(4).border_1().border_color(t.blocked))
+            .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(x.text))
+            .child(div().flex_none().text_size(11).mt(1).text_color(t.dim).child(ago(x.at)))
+            .child(div().id(`sd-open-done-${k}`).flex_none().px(7).h(20).flex().items_center().rounded(5).cursor_pointer()
+              .border_1().border_color(t.border).text_size(11).text_color(t.muted)
+              .hover((h) => h.bg(alpha(t.ansi2, "1f")).text_color(t.ansi2).border_color(alpha(t.ansi2, "66")))
+              .tooltip("Done, or no longer needed")
+              .on_click((_e, cx) => this.closeOpen(x.id, cx))
+              .child("Done"))))
+          .when(done.length > 0, (el) => el.child(h_flex().id("sd-done-fold").gap(6).items_center().px(10).py(3).rounded(6).cursor_pointer()
+            .hover((h) => h.bg(t.hover))
+            .on_click((_e, cx) => { this.doneShown = !this.doneShown; cx.notify(); })
+            .child(svg(`mods/workspace-chrome/chevron-${this.doneShown ? "down" : "right"}.svg`).size(10).text_color(t.dim))
+            .child(div().text_size(11).text_color(t.dim).child(`Done · ${done.length}`))))
+          .when(done.length > 0 && Boolean(this.doneShown), (el) => el.children(done.map((x, k) => h_flex().id(`sd-done-${k}`).gap(10).items_start().px(10).py(4)
+            .child(div().flex_none().text_size(11).text_color(t.ansi2).child("✓"))
+            .child(div().flex_1().min_w(0).text_size(12).text_color(t.dim).child(x.text))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(x.by === "you" ? "you" : "Claude")))))));
     col = col
         // What it waits on
         .when(status === "blocked", (e) => e.child(v_flex().gap(12).p(12).rounded(10).border_1().border_color(alpha(t.blocked, "73")).bg(alpha(t.blocked, "12"))
@@ -1185,11 +1534,6 @@ export default class ClaudeReader extends View {
             .when(Boolean(permit.what), (x) => x.child(div().px(8).py(6).rounded(6).bg(t.raised).font_family(mono).text_size(11.5).text_color(t.muted).child(permit.what)))))
           .child(div().text_size(11).text_color(t.dim).child("Answer in the terminal on the left."))));
     col = col
-        // The plan
-        .when(steps.length > 0, (e) => e.child(v_flex().gap(4)
-          .child(label("PLAN"))
-          .child(v_flex().gap(1).children(steps.map(stepRow)))));
-    col = col
         // Prompts queued for after this turn (prompt-queue), the next one first.
         .when(Boolean(this.queued?.queue?.length), (e) => e.child(v_flex().gap(4)
           .child(h_flex().items_center().gap(6).child(label(`QUEUED · ${this.queued.queue.length}`))
@@ -1198,11 +1542,6 @@ export default class ClaudeReader extends View {
             .when(k === 0, (x) => x.bg(alpha(t.foreground, "08")))
             .child(div().flex_none().w(36).text_size(10.5).font_semibold().text_color(k === 0 ? t.working : t.dim).child(k === 0 ? "NEXT" : `${k + 1}`))
             .child(div().flex_1().min_w(0).text_size(12).text_color(k === 0 ? t.foreground : t.muted).child(q.length > 240 ? q.slice(0, 238) + "…" : q))))));
-    col = col
-        // No plan: the turn's tools, the last few
-        .when(!steps.length && plainTools.length > 0 && !wrap, (e) => e.child(v_flex().gap(2)
-          .child(label(`STEPS · ${plainTools.length}`))
-          .children(plainTools.slice(-6).map((i) => this.stepLine(i, t, status)))));
     col = col
         // Subagents of this request: what each does, its kind, running or done and how long
         .when(agentsNow.length > 0, (e) => e.child(v_flex().gap(4)
@@ -1232,32 +1571,6 @@ export default class ClaudeReader extends View {
               .when(Boolean(a.said) && !run, (e) => e.child(div().pl(10).border_l(2).border_color(alpha(tone, "66"))
                 .text_size(11.5).text_color(t.dim).child(a.said)));
           }))));
-    col = col
-        // What was done
-        .when(Boolean(wrap), (e) => e.child(v_flex().gap(10).p(12).rounded(10).border_1().border_color(t.border).bg(t.raised)
-          .child(h_flex().gap(8).items_center().child(label("DONE")).child(div().flex_1()).child(testedChip(wrap)))
-          .child(v_flex().gap(5).children((wrap.done ?? []).map((line) => h_flex().gap(8).items_start().text_size(12.5)
-            .child(div().flex_none().text_color(t.ansi2).child("•"))
-            .child(div().flex_1().min_w(0).text_color(t.foreground).child(String(line))))))
-          .when(Boolean(wrap.forYou), (el) => el.child(v_flex().gap(3).p(10).rounded(8).bg(alpha(t.blocked, "1a")).border_1().border_color(alpha(t.blocked, "4d"))
-            .child(div().text_size(11).font_semibold().text_color(t.blocked).child("FOR YOU"))
-            .child(div().text_size(12.5).text_color(t.foreground).child(wrap.forYou))))
-          // Likely next steps: a click puts one in Claude's prompt (plan-steps fills it), a number
-          // typed in the prompt picks one too; nothing is sent on its own.
-          .when(Boolean(wrap.next?.length), (el) => el.child(v_flex().gap(6).pt(4)
-            .child(h_flex().gap(8).items_center()
-              .child(div().text_size(11).font_semibold().text_color(t.dim).child("NEXT"))
-              .child(div().flex_1().h(1).bg(t.border))
-              .child(div().text_size(10.5).text_color(this.nextFilled ? t.ansi2 : t.dim).child(this.nextFilled ? "In the prompt, press enter" : "click to put it in the prompt")))
-            .children(wrap.next.map((x, k) => h_flex().id(`sd-next-${k}`).gap(10).items_center().px(10).py(8).rounded(8).cursor_pointer()
-              .border_1().border_color(this.nextFilled === x ? alpha(t.ansi2, "80") : t.border)
-              .bg(this.nextFilled === x ? alpha(t.ansi2, "14") : alpha(t.foreground, "05"))
-              .hover((s) => s.bg(alpha(t.accent ?? t.ansi4, "14")).border_color(alpha(t.accent ?? t.ansi4, "66")))
-              .on_click((_e, cx) => this.pickNext(x, cx))
-              .child(div().flex_none().size(20).rounded(6).bg(alpha(t.accent ?? t.ansi4, "26")).flex().items_center().justify_center()
-                .text_size(11).font_semibold().text_color(t.accent ?? t.ansi4).child(String(k + 1)))
-              .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(x))
-              .child(div().flex_none().text_size(12).text_color(t.dim).child("↵"))))))));
     col = col
         // Files changed in this request
         .when(files.size > 0, (e) => e.child(v_flex().gap(4)
@@ -1569,6 +1882,9 @@ export default class ClaudeReader extends View {
       const i = logs.findLastIndex((l) => `/${l.command}` === x.name || l.command === x.name.replace(/^\//, ""));
       if (i >= 0) { outFor.set(x.id, logs[i]); logs.splice(i, 1); }
     }
+    // Reading mode shows each finished turn's answer; how it got there folds into one row.
+    const list = props()?.overlay ? this.visible(status) : this.entries;
+    this.list = list;
     // In reading mode a narrower column: about 75 characters a line.
     const font = props()?.overlay ? this.readFont() : null;
     const body = v_flex().w_full().when(Boolean(font), (e) => e.font_family(font)).max_w(props()?.overlay ? 740 : 820).mx_auto().px(28).pt(22).pb(32).gap(props()?.overlay ? 32 : 24)
@@ -1585,16 +1901,16 @@ export default class ClaudeReader extends View {
         const gap = props()?.overlay ? 32 : 24;
         let y = 22 + (this.partial ? 26 + gap : 0);
         const lo = st.off - st.view * 1.5, hi = st.off + st.view * 2.5;
-        return this.entries.map((x) => {
+        return list.map((x) => {
           const h = this.heights[x.id];
           const top = y;
           y += (h ?? 120) + gap;
           if (h != null && st.view > 0 && (top + h < lo || top > hi)) return div().id(`rd-e-${x.id}`).w_full().h(h);
           return null;
         });
-      })().map((ph, k) => ph ?? (() => { const x = this.entries[k]; return div().id(`rd-e-${x.id}`).w_full()
+      })().map((ph, k) => ph ?? (() => { const x = list[k]; return div().id(`rd-e-${x.id}`).w_full()
         .on_size_change((size) => { this.heights[x.id] = size.height; })
-        .child(x.k === "you" ? this.you(x, t) : x.k === "text" ? this.text(x, t)
+        .child(x.k === "you" ? this.you(x, t) : x.k === "text" ? this.text(x, t) : x.k === "process" ? this.processRow(x, t)
         : x.k === "cmd" ? this.command(x, t, outFor)
         : x.k === "note" ? h_flex().justify_end().text_size(11.5).text_color(t.dim).child(x.text) : this.toolPictures(x, t)); })()))
       .child(this.live(t, status) ?? div());

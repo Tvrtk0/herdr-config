@@ -626,6 +626,10 @@ export default class Agents extends View {
     cx.spawn(async (cx) => {
       try {
         const next = await joinPrs(agents());
+        // The join, for the Claude side panel (claude-steps): each session's PRs by key, and the
+        // branches it pushed that have no PR yet.
+        const published = Object.fromEntries([...next].map(([a, v]) => [a, { prs: v.prs.map((p) => `${p.repo}#${p.number}`), branches: v.branches }]));
+        if (JSON.stringify(shared("agents.prs") ?? {}) !== JSON.stringify(published)) setShared("agents.prs", published);
         const sig = (m) => [...m].map(([k, v]) => `${k}:${v.prs.map((p) => p.number).join("+")}`).join(",");
         if (sig(next) !== sig(this.joined ?? new Map())) { this.joined = next; cx.notify(); }
         else this.joined = next;

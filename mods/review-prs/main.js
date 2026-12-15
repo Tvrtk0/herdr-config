@@ -68,7 +68,7 @@ function age(iso, now) {
 // ---- GitHub data ------------------------------------------------------------------------
 
 const QUERY = `query($q:String!){search(query:$q,type:ISSUE,first:60){nodes{... on PullRequest{
-number title url isDraft createdAt updatedAt additions deletions changedFiles headRefName baseRefName
+number title url isDraft createdAt updatedAt additions deletions changedFiles headRefName baseRefName mergeStateStatus
 author{__typename login} repository{nameWithOwner}
 latestReviews(first:30){nodes{author{login} state}}
 reviewThreads(first:100){nodes{isResolved comments(first:50){totalCount nodes{author{login}}}}}
@@ -114,6 +114,8 @@ function shape(p) {
       + (p.comments?.nodes ?? []).filter((c) => c.author?.login === ME).length
       + (p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && r.author?.login === ME).length,
     ci: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+    // What stands between it and the merge button: CLEAN, BEHIND, BLOCKED, DIRTY, UNSTABLE...
+    merge: p.mergeStateStatus ?? null,
     stack: null,
   };
 }
