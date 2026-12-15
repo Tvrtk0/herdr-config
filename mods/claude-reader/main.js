@@ -620,7 +620,7 @@ export default class ClaudeReader extends View {
     // The session can change (/clear, a resume): find it again now and then.
     cx.timer.every(30000, (cx) => { if (!this.inView()) return; this.file = null; this.poll(cx); });
     // The PRs' checks and reviews move on their own; ask GitHub again every minute and a half.
-    cx.timer.every(90000, (cx) => { if (this.inView() && this.prRefs?.length) this.loadPrs(cx); });
+    cx.timer.every(90000, (cx) => { if (this.inView() && (this.prRefs?.length || this.owns?.prs?.length)) this.loadPrs(cx); });
     cx.timer.every(30000, (cx) => { if (this.inView() && (props()?.part ?? "both") !== "chat") this.loadBranches(cx); });
     // review-prs and my-agents publish on their own time; draw again when what they say moves.
     cx.timer.every(3000, (cx) => {
@@ -647,7 +647,14 @@ export default class ClaudeReader extends View {
   // merged one, someone else's), in the same shape, every minute and a half.
   loadPrs(cx) {
     const pool = new Set(this.prPool().map((p) => `${p.repo}#${p.number}`));
-    const refs = (this.prRefs ?? []).filter((r) => !pool.has(`${r.repo}#${r.n}`));
+    const made = (this.owns?.prs ?? []).map((k) => ({ repo: k.split("#")[0], n: Number(k.split("#")[1]) }));
+    const seen = new Set();
+    const refs = [...made, ...(this.prRefs ?? [])].filter((r) => {
+      const k = `${r.repo}#${r.n}`;
+      if (pool.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
     if (!refs.length) return;
     const query = `query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
       number title url state isDraft mergeStateStatus headRefName additions deletions changedFiles
@@ -684,10 +691,13 @@ export default class ClaudeReader extends View {
   sessionPrs() {
     const joined = shared("agents.prs")?.[this.terminal()] ?? null;
     const pool = new Map(this.prPool().map((p) => [`${p.repo}#${p.number}`, p]));
-    const own = joined?.prs ?? [];
+    const own = [...new Set([...(joined?.prs ?? []), ...(this.owns?.prs ?? [])])];
     const named = [...(this.prRefs ?? [])].reverse().map((r) => `${r.repo}#${r.n}`).filter((k) => !own.includes(k));
     const find = (k) => pool.get(k) ?? this.prExtra?.[k] ?? null;
-    return { prs: own.map(find).filter(Boolean), mentioned: named.slice(0, 6).map(find).filter(Boolean), branches: joined?.branches ?? [] };
+    const mine = own.map(find).filter((p) => p && !p.error);
+    const live = mine.filter((p) => (p.state ?? "OPEN") === "OPEN");
+    const shipped = mine.filter((p) => (p.state ?? "OPEN") !== "OPEN").sort((a, b) => b.number - a.number);
+    return { prs: live, shipped, mentioned: named.slice(0, 6).map(find).filter(Boolean), branches: joined?.branches ?? [] };
   }
 
   inView() {
@@ -1429,13 +1439,20 @@ export default class ClaudeReader extends View {
     this.branchBusy = true;
     cx.spawn(async (cx) => {
       try {
-        const o = this.owns?.file === this.file ? this.owns : { file: this.file, size: 0, branches: [] };
+        const o = this.owns?.file === this.file ? this.owns : { file: this.file, size: 0, branches: [], prs: [] };
         const r = await exec("python3", ["-I", `${appHome()}/mods/my-agents/owns.py`, this.file, String(o.size)]).catch(() => null);
         try {
           const got = JSON.parse(r?.stdout ?? "null");
-          if (got) { for (const b of got.branches) if (!o.branches.includes(b)) o.branches.push(b); o.size = got.size; }
+          if (got) {
+            for (const b of got.branches) if (!o.branches.includes(b)) o.branches.push(b);
+            for (const k of got.prs ?? []) if (!o.prs.includes(k)) o.prs.push(k);
+            o.size = got.size;
+          }
         } catch {}
+        const before = this.owns?.prs?.length ?? 0;
         this.owns = o;
+        // PRs it opened that review-prs no longer carries (merged, closed) are asked of GitHub.
+        if (o.prs.length !== before) this.loadPrs(cx);
         const git = (dir, args) => exec("git", ["-C", dir, ...args]).catch(() => null);
         const trees = new Map();
         let path = null;
@@ -1558,9 +1575,23 @@ export default class ClaudeReader extends View {
           .when(Boolean(lead), (e) => e.child(div().text_size(12.5).text_color(t.foreground).child(lead))));
     col = col
         // The pull requests this session touches, as GitHub has them now (its branches are below)
-        .when(Boolean(work.prs.length || work.mentioned.length), (e) => e.child(v_flex().min_w(0).gap(6)
+        .when(Boolean(work.prs.length || work.shipped.length || work.mentioned.length), (e) => e.child(v_flex().min_w(0).gap(6)
           .child(label("PULL REQUESTS"))
           .children(work.prs.map((p, k) => this.prRow(p, k, t)))
+          // What the session already shipped: one quiet line each, newest first, kept so the
+          // panel shows what got done here.
+          .when(work.shipped.length > 0, (el) => el.child(v_flex().min_w(0).rounded(8).border_1().border_color(t.border)
+            .children(work.shipped.map((p, k) => {
+              const merged = p.state === "MERGED";
+              const tone = merged ? t.ansi5 ?? t.accent : t.ansi1;
+              return h_flex().id(`sd-pr-s-${k}`).gap(8).items_center().px(10).py(7).min_w(0).cursor_pointer()
+                .when(k > 0, (x) => x.border_t(1).border_color(t.border))
+                .on_click(() => exec("open", [p.url]).catch(() => {}))
+                .child(svg(`mods/workspace-chrome/${merged ? "circle-check" : "x"}.svg`).flex_none().size(13).text_color(tone))
+                .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.title ?? ""))
+                .child(div().flex_none().text_size(10.5).text_color(tone).child(merged ? "Merged" : "Closed"));
+            }))))
           // Other PRs the session named (someone else's, a merged one), folded so they never
           // take the panel.
           .when(work.mentioned.length > 0, (el) => el.child(this.fold(t, "sd-pr-more", "Also mentioned", work.mentioned.length, Boolean(this.mentionedShown),
