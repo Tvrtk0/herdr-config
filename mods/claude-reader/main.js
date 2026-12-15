@@ -1492,7 +1492,18 @@ export default class ClaudeReader extends View {
     }
     const dur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`; };
     const took = asked ? dur((working ? Date.now() : (this.spokeAt ?? Date.now())) - asked) : "";
-    const label = (text) => div().text_size(11).font_semibold().text_color(t.dim).child(text);
+    // A section's heading: its icon, the name in sentence case, a count when given ("NAME · 3"),
+    // in the foreground so the sections read as blocks.
+    const ICON = { "PULL REQUESTS": "git-compare", TODO: "square", BRANCHES: "git-branch", "OUTSIDE THE REPO": "folder", FILES: "files", AGENTS: "layers", QUEUED: "clock", NOTES: "file-text" };
+    const label = (text) => {
+      const [name, count] = String(text).split(" · ");
+      const icon = ICON[name];
+      const shown = name === "TODO" ? "TODO" : name === name.toUpperCase() ? name[0] + name.slice(1).toLowerCase() : name;
+      return h_flex().gap(7).items_center().pt(4).pb(2)
+        .when(Boolean(icon), (x) => x.child(svg(`mods/workspace-chrome/${icon}.svg`).flex_none().size(13).text_color(t.muted)))
+        .child(div().flex_none().text_size(12.5).font_semibold().text_color(t.foreground).child(shown))
+        .when(count != null, (x) => x.child(div().flex_none().text_size(11.5).text_color(t.dim).child(count)));
+    };
     // The turn ended but its plan did not (steps still open, no wrap-up): Claude is waiting on
     // something running on (a CI watch, a shell) and goes on when it reports. Not "Done".
     const waiting = !working && status !== "blocked" && steps.length > 0 && doneN < steps.length
