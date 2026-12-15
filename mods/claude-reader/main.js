@@ -1545,7 +1545,7 @@ export default class ClaudeReader extends View {
     col = col
         // The pull requests this session touches, as GitHub has them now (its branches are below)
         .when(Boolean(work.prs.length || work.mentioned.length), (e) => e.child(v_flex().min_w(0).gap(6)
-          .child(label(`PULL REQUESTS · ${work.prs.length}`))
+          .child(label("PULL REQUESTS"))
           .children(work.prs.map((p, k) => this.prRow(p, k, t)))
           // Other PRs the session named (someone else's, a merged one), folded so they never
           // take the panel.
@@ -1571,7 +1571,7 @@ export default class ClaudeReader extends View {
         // confirmed, something owed to you, a decision of yours. Done closes one from here, and
         // the closed ones fold into a card under it.
         .when(open.length > 0 || done.length > 0, (e) => e.child(v_flex().min_w(0).gap(4)
-          .child(label(`TODO · ${open.length}`))
+          .child(label("TODO"))
           .children(open.map((x, k) => h_flex().id(`sd-open-${k}`).gap(10).items_start().px(10).py(6).rounded(8)
             .border_1().border_color(alpha(t.blocked, "40")).bg(alpha(t.blocked, "0d"))
             .child(div().flex_none().size(7).mt(5).rounded(4).border_1().border_color(t.blocked))
@@ -1594,7 +1594,7 @@ export default class ClaudeReader extends View {
         // The session's branches and where they are checked out: a PR's state when there is
         // one, what waits to be committed or pushed, and a merged branch whose worktree can go.
         .when(Boolean(this.branches?.length), (e) => e.child(v_flex().min_w(0).gap(6)
-          .child(label(`BRANCHES · ${this.branches.length}`))
+          .child(label("BRANCHES"))
           .children(this.branches.map((b, k) => {
             const pool = [...this.prPool(), ...Object.values(this.prExtra ?? {})];
             const pr = pool.find((p) => (p.headRefName ?? p.branch) === b.branch && p.state !== "CLOSED") ?? null;
