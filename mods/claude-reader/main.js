@@ -1407,7 +1407,7 @@ export default class ClaudeReader extends View {
   // A quiet card for what is secondary (PRs only named, items already closed): a header with
   // the count, and the rows inside the same card once opened.
   fold(t, id, title, count, shown, toggle, rows) {
-    return v_flex().rounded(8).border_1().border_color(t.border).overflow_hidden()
+    return v_flex().min_w(0).rounded(8).border_1().border_color(t.border).overflow_hidden()
       .child(h_flex().id(`${id}-head`).gap(8).items_center().px(10).h(30).cursor_pointer()
         .when(shown, (x) => x.bg(t.raised)).hover((h) => h.bg(t.hover))
         .on_click((_e, cx) => { toggle(); cx.notify(); })
@@ -1415,7 +1415,7 @@ export default class ClaudeReader extends View {
         .child(div().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).child(String(count)))
         .child(div().flex_1())
         .child(svg(`mods/workspace-chrome/chevron-${shown ? "down" : "right"}.svg`).size(11).text_color(t.dim)))
-      .when(shown, (e) => e.children(rows.map((r) => div().border_t(1).border_color(t.border).child(r))));
+      .when(shown, (e) => e.children(rows.map((r) => div().min_w(0).border_t(1).border_color(t.border).child(r))));
   }
 
   // The branches this session made (created or pushed, as my-agents' owns.py reads them from
@@ -1544,7 +1544,7 @@ export default class ClaudeReader extends View {
           .when(Boolean(lead), (e) => e.child(div().text_size(12.5).text_color(t.foreground).child(lead))));
     col = col
         // The pull requests this session touches, as GitHub has them now (its branches are below)
-        .when(Boolean(work.prs.length || work.mentioned.length), (e) => e.child(v_flex().gap(6)
+        .when(Boolean(work.prs.length || work.mentioned.length), (e) => e.child(v_flex().min_w(0).gap(6)
           .child(label(`PULL REQUESTS · ${work.prs.length}`))
           .children(work.prs.map((p, k) => this.prRow(p, k, t)))
           // Other PRs the session named (someone else's, a merged one), folded so they never
@@ -1570,8 +1570,8 @@ export default class ClaudeReader extends View {
         // What stays open across requests (plan-steps' open_items): unverified work, a deploy not
         // confirmed, something owed to you, a decision of yours. Done closes one from here, and
         // the closed ones fold into a card under it.
-        .when(open.length > 0 || done.length > 0, (e) => e.child(v_flex().gap(4)
-          .child(label(`LOOSE ENDS · ${open.length}`))
+        .when(open.length > 0 || done.length > 0, (e) => e.child(v_flex().min_w(0).gap(4)
+          .child(label(`TODO · ${open.length}`))
           .children(open.map((x, k) => h_flex().id(`sd-open-${k}`).gap(10).items_start().px(10).py(6).rounded(8)
             .border_1().border_color(alpha(t.blocked, "40")).bg(alpha(t.blocked, "0d"))
             .child(div().flex_none().size(7).mt(5).rounded(4).border_1().border_color(t.blocked))
@@ -1583,7 +1583,7 @@ export default class ClaudeReader extends View {
               .tooltip("Done, or no longer needed")
               .on_click((_e, cx) => this.closeOpen(x.id, cx))
               .child("Done"))))
-          .when(done.length > 0, (el) => el.child(this.fold(t, "sd-done", "Tied up", done.length, Boolean(this.doneShown),
+          .when(done.length > 0, (el) => el.child(this.fold(t, "sd-done", "Resolved", done.length, Boolean(this.doneShown),
             () => { this.doneShown = !this.doneShown; },
             done.map((x, k) => h_flex().id(`sd-done-${k}`).gap(10).items_start().px(10).py(7)
               .child(svg("mods/workspace-chrome/circle-check.svg").flex_none().mt(1).size(13).text_color(t.ansi2))
@@ -1593,7 +1593,7 @@ export default class ClaudeReader extends View {
     col = col
         // The session's branches and where they are checked out: a PR's state when there is
         // one, what waits to be committed or pushed, and a merged branch whose worktree can go.
-        .when(Boolean(this.branches?.length), (e) => e.child(v_flex().gap(6)
+        .when(Boolean(this.branches?.length), (e) => e.child(v_flex().min_w(0).gap(6)
           .child(label(`BRANCHES · ${this.branches.length}`))
           .children(this.branches.map((b, k) => {
             const pool = [...this.prPool(), ...Object.values(this.prExtra ?? {})];
@@ -1601,7 +1601,7 @@ export default class ClaudeReader extends View {
             const merged = pr?.state === "MERGED" || (!pr && (shared("review.own")?.closedBranches ?? []).some((c) => c.endsWith(`:${b.branch}`)));
             const chip = (text, tone) => div().flex_none().px(6).h(17).flex().items_center().rounded(4).bg(alpha(tone, "1c")).text_size(10.5).text_color(tone).child(text);
             const where = b.dir ? b.dir.replace(home(), "~") : b.exists ? "No worktree" : "Gone from this repo";
-            return v_flex().id(`sd-br-${k}`).gap(5).px(10).py(8).rounded(8).border_1().border_color(b.here ? alpha(t.accent ?? t.ansi4, "66") : t.border)
+            return v_flex().id(`sd-br-${k}`).min_w(0).gap(5).px(10).py(8).rounded(8).border_1().border_color(b.here ? alpha(t.accent ?? t.ansi4, "66") : t.border)
               .when(Boolean(b.dir), (x) => x.cursor_pointer().hover((h) => h.bg(t.hover)).tooltip(`Open ${where} in Finder`).on_click(() => exec("open", [b.dir]).catch(() => {})))
               .opacity(merged ? 0.75 : 1)
               .child(h_flex().gap(7).items_center().min_w(0)
