@@ -9,7 +9,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, Editor, EditorState } from "gpui-base";
-import { exec, hc, home, appHome, props, theme, panes, readTextFile, nextCommand, settings, run, shared, setShared, focused, agents, closeOverlay, openOverlay, layout, window } from "herdr";
+import { exec, hc, home, appHome, props, theme, panes, readTextFile, nextCommand, settings, run, shared, setShared, focused, agents, closeOverlay, openOverlay, layout, window, spaces } from "herdr";
 
 // Text faces reading mode can wear, all shipped with macOS: Herdr's own, two modern serifs
 // made for screens, two classic book serifs and a humanist sans.
@@ -1359,6 +1359,50 @@ export default class ClaudeReader extends View {
   // One PR, in more detail than the left sidebar's dot: state and title, its place in a stack,
   // the size of the change, then what stands between it and the merge: checks, GitHub's merge
   // state, reviews, and the threads and comments waiting on you.
+  // A PR in Herdr: its tab if one is open anywhere (review-prs names them "#123"), else a new
+  // pr-diff tab here.
+  openPr(p) {
+    const name = `#${p.number}`;
+    for (const sp of spaces()) {
+      const tab = (sp.tabs ?? []).find((tb) => tb.name === name);
+      if (tab) { run("space.select", { id: sp.id }); run("tab.select", { id: tab.id }); return; }
+    }
+    run("tab.new", { name, mod: "pr-diff", props: { repo: p.repo, number: p.number, url: p.url } });
+  }
+
+  // The small "GitHub" button on a PR row; the row itself opens the PR in Herdr.
+  ghButton(p, t, id) {
+    return div().id(id).flex_none().px(6).h(18).flex().items_center().gap(3).rounded(5).cursor_pointer()
+      .border_1().border_color(t.border).text_size(10.5).text_color(t.dim)
+      .hover((h) => h.text_color(t.foreground).bg(t.hover))
+      .tooltip("Open on GitHub")
+      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [p.url]).catch(() => {}); })
+      .child("GitHub ↗");
+  }
+
+  // Removes a merged branch's worktree and the local branch (git refuses a worktree with
+  // changes). The branch on GitHub is left alone.
+  cleanUp(b, cx) {
+    this.cleaning = b.branch;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let err = null;
+      if (b.dir) {
+        const r = await exec("git", ["-C", this.cwd, "worktree", "remove", b.dir]).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (r.code !== 0) err = (r.stderr || r.stdout || "git worktree remove failed").trim().split("\n").pop();
+      }
+      if (!err) {
+        const r = await exec("git", ["-C", this.cwd, "branch", "-D", b.branch]).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (r.code !== 0) err = (r.stderr || "git branch -D failed").trim().split("\n").pop();
+      }
+      this.cleaning = null;
+      this.cleanArm = null;
+      this.cleanErr = err ? { branch: b.branch, text: err } : null;
+      this.loadBranches(cx);
+      cx.notify();
+    });
+  }
+
   prRow(p, k, t) {
     const chip = (text, tone) => div().px(6).h(18).flex().items_center().rounded(5).bg(alpha(tone, "1f")).text_size(10.5).text_color(tone).child(text);
     if (p.error) return h_flex().id(`sd-pr-${k}`).gap(8).px(10).py(6).text_size(12).text_color(t.dim).child(`#${p.number} · GitHub did not answer`);
@@ -1375,11 +1419,13 @@ export default class ClaudeReader extends View {
     return v_flex().id(`sd-pr-${k}`).gap(6).px(10).py(8).rounded(8).cursor_pointer()
       .border_1().border_color(t.border).bg(open ? t.raised : alpha(t.foreground, "05"))
       .hover((x) => x.bg(t.hover))
-      .on_click(() => exec("open", [p.url]).catch(() => {}))
+      .tooltip("Open in Herdr")
+      .on_click(() => this.openPr(p))
       .child(h_flex().gap(8).items_center().min_w(0)
         .child(div().flex_none().size(7).rounded(4).bg(tone))
         .child(div().flex_none().text_size(12).font_semibold().text_color(open ? t.foreground : t.muted).child(`#${p.number}`))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(open ? t.foreground : t.dim).child(p.title ?? "")))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(open ? t.foreground : t.dim).child(p.title ?? ""))
+        .child(this.ghButton(p, t, `sd-pr-gh-${k}`)))
       .child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
         .when(Boolean(p.stack), (x) => x.child(div().child(`stack ${p.stack.at + 1}/${p.stack.of}`)))
         .when(p.add != null, (x) => x.child(div().text_color(t.ansi2).child(`+${p.add}`)).child(div().text_color(t.ansi1).child(`−${p.del}`)))
@@ -1574,43 +1620,6 @@ export default class ClaudeReader extends View {
             .child(div().h_full().rounded(2).bg(stateColor).w(Math.max(4, Math.round((this.barW ?? 300) * doneN / steps.length))))))
           .when(Boolean(lead), (e) => e.child(div().text_size(12.5).text_color(t.foreground).child(lead))));
     col = col
-        // The pull requests this session touches, as GitHub has them now (its branches are below)
-        .when(Boolean(work.prs.length || work.shipped.length || work.mentioned.length), (e) => e.child(v_flex().min_w(0).gap(6)
-          .child(label("PULL REQUESTS"))
-          .children(work.prs.map((p, k) => this.prRow(p, k, t)))
-          // What the session already shipped: one quiet line each, newest first, kept so the
-          // panel shows what got done here.
-          .when(work.shipped.length > 0, (el) => el.child(v_flex().min_w(0).rounded(8).border_1().border_color(t.border)
-            .children(work.shipped.map((p, k) => {
-              const merged = p.state === "MERGED";
-              const tone = merged ? t.ansi5 ?? t.accent : t.ansi1;
-              return h_flex().id(`sd-pr-s-${k}`).gap(8).items_center().px(10).py(7).min_w(0).cursor_pointer()
-                .when(k > 0, (x) => x.border_t(1).border_color(t.border))
-                .on_click(() => exec("open", [p.url]).catch(() => {}))
-                .child(svg(`mods/workspace-chrome/${merged ? "circle-check" : "x"}.svg`).flex_none().size(13).text_color(tone))
-                .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
-                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.title ?? ""))
-                .child(div().flex_none().text_size(10.5).text_color(tone).child(merged ? "Merged" : "Closed"));
-            }))))
-          // Other PRs the session named (someone else's, a merged one), folded so they never
-          // take the panel.
-          .when(work.mentioned.length > 0, (el) => el.child(this.fold(t, "sd-pr-more", "Also mentioned", work.mentioned.length, Boolean(this.mentionedShown),
-            () => { this.mentionedShown = !this.mentionedShown; },
-            work.mentioned.map((p, k) => {
-              const st = p.state ?? "OPEN";
-              const tone = st === "MERGED" ? t.ansi5 ?? t.accent : st === "CLOSED" ? t.ansi1 : t.ansi2;
-              return v_flex().id(`sd-pr-m-${k}`).gap(3).px(10).py(7).cursor_pointer().min_w(0)
-                .on_click(() => exec("open", [p.url]).catch(() => {}))
-                .child(h_flex().gap(6).items_center().min_w(0)
-                  .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
-                  .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(p.title ?? "")))
-                .child(h_flex().gap(6).items_center().text_size(10.5)
-                  .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(alpha(tone, "1f")).text_color(tone)
-                    .child(st === "MERGED" ? "Merged" : st === "CLOSED" ? "Closed" : p.draft ? "Draft" : "Open"))
-                  .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child([p.author, (p.repo ?? "").split("/").pop()].filter(Boolean).join(" · "))));
-            }))))
-          ));
-    col = col
         // What stays open across requests (plan-steps' open_items): unverified work, a deploy not
         // confirmed, something owed to you, a decision of yours. Done closes one from here, and
         // the closed ones fold into a card under it.
@@ -1635,6 +1644,47 @@ export default class ClaudeReader extends View {
                 .child(div().text_size(12).text_color(t.muted).child(x.text))
                 .child(div().text_size(10.5).text_color(t.dim).child([x.by === "you" ? "Closed by you" : "Closed by Claude", x.closedAt ? ago(x.closedAt) : null].filter(Boolean).join(" · "))))))))));
     col = col
+        // The pull requests this session touches, as GitHub has them now (its branches are below)
+        .when(Boolean(work.prs.length || work.shipped.length || work.mentioned.length), (e) => e.child(v_flex().min_w(0).gap(6)
+          .child(label("PULL REQUESTS"))
+          .children(work.prs.map((p, k) => this.prRow(p, k, t)))
+          // What the session already shipped: one quiet line each, newest first, kept so the
+          // panel shows what got done here.
+          .when(work.shipped.length > 0, (el) => el.child(v_flex().min_w(0).rounded(8).border_1().border_color(t.border)
+            .children(work.shipped.map((p, k) => {
+              const merged = p.state === "MERGED";
+              const tone = merged ? t.ansi5 ?? t.accent : t.ansi1;
+              return h_flex().id(`sd-pr-s-${k}`).gap(8).items_center().px(10).py(7).min_w(0).cursor_pointer()
+                .when(k > 0, (x) => x.border_t(1).border_color(t.border))
+                .tooltip("Open in Herdr")
+                .on_click(() => this.openPr(p))
+                .child(svg(`mods/workspace-chrome/${merged ? "circle-check" : "x"}.svg`).flex_none().size(13).text_color(tone))
+                .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(p.title ?? ""))
+                .child(div().flex_none().text_size(10.5).text_color(tone).child(merged ? "Merged" : "Closed"))
+                .child(this.ghButton(p, t, `sd-pr-s-gh-${k}`));
+            }))))
+          // Other PRs the session named (someone else's, a merged one), folded so they never
+          // take the panel.
+          .when(work.mentioned.length > 0, (el) => el.child(this.fold(t, "sd-pr-more", "Also mentioned", work.mentioned.length, Boolean(this.mentionedShown),
+            () => { this.mentionedShown = !this.mentionedShown; },
+            work.mentioned.map((p, k) => {
+              const st = p.state ?? "OPEN";
+              const tone = st === "MERGED" ? t.ansi5 ?? t.accent : st === "CLOSED" ? t.ansi1 : t.ansi2;
+              return v_flex().id(`sd-pr-m-${k}`).gap(3).px(10).py(7).cursor_pointer().min_w(0)
+                .tooltip("Open in Herdr")
+                .on_click(() => this.openPr(p))
+                .child(h_flex().gap(6).items_center().min_w(0)
+                  .child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(`#${p.number}`))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(p.title ?? ""))
+                  .child(this.ghButton(p, t, `sd-pr-m-gh-${k}`)))
+                .child(h_flex().gap(6).items_center().text_size(10.5)
+                  .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(alpha(tone, "1f")).text_color(tone)
+                    .child(st === "MERGED" ? "Merged" : st === "CLOSED" ? "Closed" : p.draft ? "Draft" : "Open"))
+                  .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child([p.author, (p.repo ?? "").split("/").pop()].filter(Boolean).join(" · "))));
+            }))))
+          ));
+    col = col
         // The session's branches and where they are checked out: a PR's state when there is
         // one, what waits to be committed or pushed, and a merged branch whose worktree can go.
         .when(Boolean(this.branches?.length), (e) => e.child(v_flex().min_w(0).gap(6)
@@ -1644,7 +1694,13 @@ export default class ClaudeReader extends View {
             const pr = pool.find((p) => (p.headRefName ?? p.branch) === b.branch && p.state !== "CLOSED") ?? null;
             const merged = pr?.state === "MERGED" || (!pr && (shared("review.own")?.closedBranches ?? []).some((c) => c.endsWith(`:${b.branch}`)));
             const chip = (text, tone) => div().flex_none().px(6).h(17).flex().items_center().rounded(4).bg(alpha(tone, "1c")).text_size(10.5).text_color(tone).child(text);
-            const where = b.dir ? b.dir.replace(home(), "~") : b.exists ? "No worktree" : "Gone from this repo";
+            const where = b.dir ? b.dir.replace(home(), "~") : b.exists ? "No worktree" : merged ? "Worktree and local branch removed" : "Not in this repo";
+            // A merged branch with nothing uncommitted or unpushed, not the folder this session
+            // stands in, can go: its worktree and the local branch.
+            const tidy = merged && (b.dir || b.exists) && b.dirty === 0 && !((b.ahead ?? 0) > 0) && !b.here;
+            const armed = this.cleanArm === b.branch;
+            const busy = this.cleaning === b.branch;
+            const failed = this.cleanErr?.branch === b.branch ? this.cleanErr.text : null;
             return v_flex().id(`sd-br-${k}`).min_w(0).gap(5).px(10).py(8).rounded(8).border_1().border_color(b.here ? alpha(t.accent ?? t.ansi4, "66") : t.border)
               .when(Boolean(b.dir), (x) => x.cursor_pointer().hover((h) => h.bg(t.hover)).tooltip(`Open ${where} in Finder`).on_click(() => exec("open", [b.dir]).catch(() => {})))
               .opacity(merged ? 0.75 : 1)
@@ -1660,7 +1716,24 @@ export default class ClaudeReader extends View {
                   : chip("Local only", t.muted))
                 .when(b.dirty > 0, (x) => x.child(chip(`${b.dirty} uncommitted`, t.working)))
                 .when((b.ahead ?? 0) > 0, (x) => x.child(chip(`${b.ahead} unpushed`, t.working)))
-                .when(merged && Boolean(b.dir) && b.dirty === 0, (x) => x.child(chip("Worktree can go", t.dim))));
+                .when(tidy && !armed, (x) => x.child(div().id(`sd-br-clean-${k}`).flex_none().px(7).h(17).flex().items_center().rounded(4).cursor_pointer()
+                  .border_1().border_color(t.border).text_size(10.5).text_color(t.muted)
+                  .hover((h) => h.text_color(t.foreground).bg(t.hover))
+                  .tooltip(b.dir ? "Remove the worktree and the local branch" : "Delete the local branch")
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.cleanArm = b.branch; this.cleanErr = null; cx.notify(); })
+                  .child("Clean up"))))
+              .when(tidy && armed, (x) => x.child(h_flex().gap(6).items_center().px(8).py(6).rounded(6).bg(alpha(t.ansi1, "12")).border_1().border_color(alpha(t.ansi1, "40"))
+                .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).child(busy ? "Removing…" : b.dir ? "Remove the worktree and the local branch?" : "Delete the local branch?"))
+                .when(!busy, (y) => y
+                  .child(div().id(`sd-br-no-${k}`).flex_none().px(7).h(20).flex().items_center().rounded(5).cursor_pointer().text_size(11).text_color(t.muted)
+                    .hover((h) => h.bg(t.hover))
+                    .on_click((_e, cx) => { cx.stop_propagation(); this.cleanArm = null; cx.notify(); })
+                    .child("Cancel"))
+                  .child(div().id(`sd-br-yes-${k}`).flex_none().px(7).h(20).flex().items_center().rounded(5).cursor_pointer().text_size(11)
+                    .bg(alpha(t.ansi1, "26")).text_color(t.ansi1).hover((h) => h.bg(alpha(t.ansi1, "40")))
+                    .on_click((_e, cx) => { cx.stop_propagation(); this.cleanUp(b, cx); })
+                    .child("Remove")))))
+              .when(Boolean(failed), (x) => x.child(div().text_size(11).text_color(t.ansi1).child(failed)));
           }))));
     col = col
         // What it waits on
