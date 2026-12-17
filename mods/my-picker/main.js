@@ -8,30 +8,16 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, terminals, panes, run, hc, exec, theme, settings, props, closeOverlay, openOverlay, shared, setShared, home } from "herdr";
 
-const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
-
-// Space colors, kept by space id in shared "space.colors": a theme
-// color name ("ansi6") or a picked #rrggbb. A space seen without one gets
-// the theme color fewest spaces use, once; every mod does the same in the
-// same order, so they agree, and adding or renaming spaces moves nothing.
-const PROJECT_COLORS = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-function spaceColors() {
-  const ids = new Set(spaces().map((p) => p.id));
-  const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-  let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
-  for (const p of spaces()) {
-    if (kept[p.id] || p.name === "~") continue;
-    const uses = (c) => Object.values(kept).filter((v) => v === c).length;
-    kept[p.id] = PROJECT_COLORS.reduce((best, c) => (uses(c) < uses(best) ? c : best));
-    changed = true;
-  }
-  if (changed) setShared("space.colors", kept);
-  return kept;
-}
+// A space's colour: the slot 1..18 my-agents gives it (shared "space.colors", only it
+// writes there), the theme's ANSI colour for slots 1..6, a fixed one after that.
+const SLOT_KEYS = ["ansi5", "ansi6", "ansi9", "ansi12", "ansi11", "ansi10"];
+// Kept in step with my-agents' SLOT_EXTRA (slots 7..18).
+const SLOT_EXTRA = ["#f5a576", "#f7c66b", "#cde77f", "#86d993", "#6fd3e8", "#8fb4ff", "#a99bff", "#e0a3f5", "#f59ac8", "#e8b4a0", "#c9b59a", "#a8b3c2"];
 function spaceColor(t, p) {
   if (p.name === "~") return t.dim;
-  const c = spaceColors()[p.id] ?? PROJECT_COLORS[0];
-  return c.startsWith("#") ? c : (MARK[c] ?? t[c]);
+  const slot = (shared("space.colors") ?? {})[p.id];
+  if (!Number.isInteger(slot)) return t.muted;
+  return slot > 6 ? SLOT_EXTRA[slot - 7] : t[SLOT_KEYS[slot - 1]] ?? t.muted;
 }
 
 // The agent's icon from the app's program table: a one-color glyph or a picture.

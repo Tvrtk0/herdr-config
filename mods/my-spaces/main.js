@@ -34,9 +34,16 @@ const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
 
-// What a stored color name looks like on an avatar (the same in every mod
-// that draws space avatars): one strong color per hue, light and dark alike.
-const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+// A space's colour is a slot 1..6 my-agents gives it (shared "space.colors"): the theme's
+// ANSI colour for that slot. The slot colours are light, so the letter is the chrome colour.
+const SLOT_KEYS = ["ansi5", "ansi6", "ansi9", "ansi12", "ansi11", "ansi10"];
+// Kept in step with my-agents' SLOT_EXTRA (slots 7..18).
+const SLOT_EXTRA = ["#f5a576", "#f7c66b", "#cde77f", "#86d993", "#6fd3e8", "#8fb4ff", "#a99bff", "#e0a3f5", "#f59ac8", "#e8b4a0", "#c9b59a", "#a8b3c2"];
+function avatar(w, t) {
+  const slot = (shared("space.colors") ?? {})[w.id];
+  const fill = Number.isInteger(slot) ? (slot > 6 ? SLOT_EXTRA[slot - 7] : t[SLOT_KEYS[slot - 1]]) : null;
+  return fill ? { fill, ink: t.chrome } : { fill: t.hover, ink: t.dim };
+}
 
 // A space speaks up only when something in it needs you.
 export function glyph(status) {
@@ -372,9 +379,7 @@ export default class Spaces extends View {
   row({ w, i, g, tree }, t) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
-    const color = colors[w.id] ?? "ansi6";
-    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const av = avatar(w, t);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -421,7 +426,7 @@ export default class Spaces extends View {
           .items_center()
           .text_size(12.5)
           .when(Boolean(tree), el => el.pl(20).child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
-          .when(!tree, el => el.child(h_flex().size(16).flex_none().rounded(4).bg(fill).items_center().justify_center().text_size(9.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?")))
+          .when(!tree, el => el.child(h_flex().size(16).flex_none().rounded(4).bg(av.fill).items_center().justify_center().text_size(9.5).font_bold().text_color(av.ink).child([...w.name][0]?.toUpperCase() ?? "?")))
           .child(div().flex_shrink(0).max_w(150).truncate().text_color(t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
       );
@@ -430,9 +435,7 @@ export default class Spaces extends View {
   // The rail: each space's coloured letter (as in the full list), its state as a dot on the
   // corner, its name on hover.
   compact({ w }, t) {
-    const colors = shared("space.colors") ?? {};
-    const color = colors[w.id] ?? "ansi6";
-    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const av = avatar(w, t);
     const dot = w.status && w.status !== "idle";
     return h_flex()
       .id(`space-${w.id}`)
@@ -448,7 +451,7 @@ export default class Spaces extends View {
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))
       .child(div().relative().size(20)
-        .child(h_flex().size(20).rounded(5).bg(fill).items_center().justify_center().text_size(11).font_bold().text_color("#ffffff")
+        .child(h_flex().size(20).rounded(5).bg(av.fill).items_center().justify_center().text_size(11).font_bold().text_color(av.ink)
           .when(!w.active, (el) => el.opacity(0.75))
           .child([...w.name][0]?.toUpperCase() ?? "?"))
         .when(dot, (el) => el.child(div().absolute().right(-3).top(-3).size(8).rounded(4).bg(tone(t, w.status)).border_1().border_color(t.chrome))));
@@ -467,18 +470,7 @@ export default class Spaces extends View {
   render() {
     const t = theme();
     const collapsed = narrow();
-    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-    const sp = spaces();
-    const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
-    for (const p of sp) {
-      if (kept[p.id] || p.name === "~") continue;
-      const uses = c => Object.values(kept).filter(v => v === c).length;
-      kept[p.id] = palette.reduce((best, c) => uses(c) < uses(best) ? c : best);
-      changed = true;
-    }
-    if (changed) setShared("space.colors", kept);
+    // Colors: my-agents assigns and publishes them; this only draws them.
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().h(24).pl(16).pr(8).items_center().justify_between().text_size(11).text_color(t.dim)
         .when(!collapsed, el => el.child("Spaces"))

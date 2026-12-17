@@ -108,7 +108,7 @@ export default class Tabs extends View {
       // The tabs, then + right after the last one; the rest of the bar is empty (it drags the
       // window). Files moved to the sidebar's top row; Changes is left out (my own is better).
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item))
-        .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
+        .child(button("tab-new", "+", () => openOverlay({ mod: "my-new", kind: "popup", width: 260, height: Math.min(640, 147 + 28 * spaces().filter((w) => w.name !== "~" && !["home", "review"].includes(w.name.toLowerCase())).length) }))))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/my-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/my-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/my-tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

@@ -601,7 +601,6 @@ export default class ClaudeReader extends View {
         if (c === "focus") { if (this.notesOpen && (props()?.part ?? "both") !== "chat") this.nvHandle.focus(); else this.handle.focus(); }
         // From keys.json (claude-steps:refs, claude-steps:files): the footer's buttons by key.
         if (c === "refs") { this.refsOpen = !this.refsOpen; if (this.refsOpen) this.notesOpen = false; }
-        if (c === "prev") this.prevOpen = !this.prevOpen;
         if (c === "files") this.toggleFiles();
         if (c === "notes") { this.notesOpen = !this.notesOpen; if (this.notesOpen) { this.refsOpen = false; this.focusNotes(cx); } }
         cx.notify();
@@ -1539,7 +1538,6 @@ export default class ClaudeReader extends View {
     const live = (plan.stepsAt ?? 0) >= asked || (status === "working" && !plan.wrap && Boolean(plan.steps?.length));
     // The request before this one, folded to a line (the mod keeps it; an older file's plan
     // from before this prompt counts too).
-    const prev = plan.prev ?? (!live && plan.steps?.length ? { steps: plan.steps, wrap: plan.wrapAt >= plan.stepsAt ? plan.wrap : null } : null);
     // What Claude waits on: its questions, or a permission for a tool.
     const pend = this.pending ?? [];
     const askQ = status === "blocked" ? pend.find((x) => x.name === "AskUserQuestion" && x.input?.questions)?.input.questions ?? null : null;
@@ -1943,43 +1941,10 @@ export default class ClaudeReader extends View {
       .child(svg("mods/files/file.svg").size(12).flex_none().text_color(filesOn ? t.foreground : t.muted))
       .child(div().text_color(filesOn ? t.foreground : t.muted).child("Files"));
     const buttons = h_flex().flex_none().gap(6).child(notesButton).child(refsButton).child(askButton).child(readButton).child(filesButton).child(allButton);
-    // Kept at the bottom, under the scrolling part: the previous request, then all changes.
-    foot = foot
-        // The request before this one, folded to a line
-        .when(Boolean(prev), (e) => {
-          const pDone = prev.steps.filter((x) => x.status === "done" || (prev.wrap && x.status !== "failed")).length;
-          const pFailed = prev.steps.filter((x) => x.status === "failed").length;
-          const tested = prev.wrap ? { yes: "Tested", failed: "Tests failed", no: "Not tested", "n/a": "" }[prev.wrap.tested] ?? "" : "";
-          return e.child(v_flex().gap(4)
-            .when(Boolean(this.prevOpen), (x) => x.child(v_flex().gap(1).pl(6)
-              // Quieter than the live plan: one line a step, its result beside it.
-              .children(prev.steps.map((st, k) => {
-                const failed = st.status === "failed";
-                const done = failed ? false : st.status === "done" || Boolean(prev.wrap);
-                return h_flex().id(`sd-pv-${k}`).gap(8).items_start().px(10).py(3).text_size(11.5)
-                  .child(div().flex_none().w(12).text_color(failed ? t.ansi1 : done ? alpha(t.ansi2, "b3") : t.dim).child(failed ? "✗" : done ? "✓" : "·"))
-                  .child(v_flex().flex_1().min_w(0)
-                    .child(div().text_color(t.muted).child(st.title ?? ""))
-                    .when(Boolean(st.result), (z) => z.child(div().text_size(11).text_color(failed ? alpha(t.ansi1, "cc") : t.dim).child(st.result))));
-              }))
-              .when(Boolean(prev.wrap?.done?.length), (y) => y.child(v_flex().gap(3).mx(10).mt(6).pt(8).border_t(1).border_color(t.border)
-                .children(prev.wrap.done.map((line) => h_flex().gap(8).items_start().text_size(11.5)
-                  .child(div().flex_none().text_color(t.ansi2).child("•"))
-                  .child(div().flex_1().min_w(0).text_color(t.muted).child(String(line)))))))))
-            .child(h_flex().gap(6).items_center().justify_end()
-              .child(h_flex().id("sd-prev").flex_none().gap(6).items_center().px(8).h(28).rounded(7).border_1().border_color(t.border).cursor_pointer().text_size(11.5)
-              .hover((x) => x.bg(t.hover))
-              .tooltip(`${prev.wrap?.done?.[0] ?? prev.steps[0]?.title ?? ""}${tested ? ` · ${tested}` : ""}`)
-              .on_click((_e, cx) => { this.prevOpen = !this.prevOpen; cx.notify(); })
-              .child(svg(`mods/workspace-chrome/chevron-${this.prevOpen ? "down" : "right"}.svg`).size(10).flex_none().text_color(t.dim))
-              // What it did (its wrap-up's first line), not where its plan ended.
-              .child(div().flex_none().text_color(t.muted).child("Previous"))
-              .child(div().flex_none().text_size(11).text_color(pFailed ? t.ansi1 : t.dim).child(`${pDone}/${prev.steps.length}${pFailed ? " ✗" : prev.wrap?.tested === "yes" ? " ✓" : ""}`)))
-              .child(buttons)));
-        });
-    if (!prev) foot = foot.child(h_flex().gap(8).items_center().child(div().flex_1()).child(buttons));
+    // Kept at the bottom, under the scrolling part.
+    foot = foot.child(h_flex().gap(8).items_center().child(div().flex_1()).child(buttons));
     // Under the buttons, the keys that open the same things, in the same order.
-    const KEYS = [["Previous", "⌘⇧H"], ["Notes", "⌘⇧N"], ["Refs", "⌘⇧E"], ["Ask", "⌘⇧A"], ["Read", "⌘R"], ["Files", "⌘⇧F"], ["Changes", "⌘⇧G"], ["Hide", "⌘⇧S"]];
+    const KEYS = [["Notes", "⌘⇧N"], ["Refs", "⌘⇧E"], ["Ask", "⌘⇧A"], ["Read", "⌘R"], ["Files", "⌘⇧F"], ["Changes", "⌘⇧G"], ["Hide", "⌘⇧S"]];
     foot = foot.child(h_flex().flex_wrap().justify_end().items_center().gap_x(14).gap_y(4).text_size(10.5)
       .children(KEYS.map(([w, k]) => h_flex().gap(5).items_center()
         .child(div().text_color(t.dim).child(w))

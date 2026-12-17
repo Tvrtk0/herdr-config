@@ -3,7 +3,7 @@
     "cmd-q": "app.quit",
     "cmd-h": "app.hide",
     "cmd-alt-h": "app.hide_others",
-    "cmd-t": "tab.new",
+    "cmd-t": "my-agents.new",
     "cmd-w": "pane.close",
     "ctrl-tab": "tab.next",
     "ctrl-shift-tab": "tab.prev",
@@ -14,7 +14,7 @@
     "cmd-]": "agent.next",
     "cmd-[": "agent.prev",
     "cmd-shift-l": "layout.switch",
-    "cmd-n": "space.new",
+    "cmd-n": "my-agents.newspace",
     "cmd-p": "mod.open:my-picker",
     "cmd-shift-p": "app.palette",
     "cmd-,": "app.settings",
@@ -77,7 +77,6 @@
     "cmd-shift-a": "mod.open:aside",
     "cmd-shift-e": "claude-steps.refs",
     "cmd-shift-f": "claude-steps.files",
-    "cmd-shift-h": "claude-steps.prev",
     "cmd-shift-n": "claude-steps.notes"
   },
   "terminal": {

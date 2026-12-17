@@ -3,27 +3,60 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, home, readTextFile, exec, appHome, hc } from "herdr";
-// A space's colour (shared "space.colors", the same in every mod that draws space letters).
-const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
-const PALETTE = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-function spaceFill(w, t) {
-  const c = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
-  return c.startsWith("#") ? c : (MARK[c] ?? t[c]);
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, home, readTextFile, exec, appHome, hc, machines, keys } from "herdr";
+// my-menu's metrics (a mod can't import another's file; keep these in step with my-menu's
+// MENU_* constants): item 31, separator 9 before a ".close" item, padding 5 and frame 1 a side.
+function menuHeight(list) {
+  const seps = list.filter((it, i) => i > 0 && String(it[1]).endsWith(".close")).length;
+  return 2 * (5 + 1) + list.length * 31 + seps * 9;
 }
-// New spaces get the least used colour; gone ones lose theirs.
-function keepColors(sp) {
-  const ids = new Set(sp.map((w) => w.id));
-  const was = shared("space.colors") ?? {};
-  const kept = Object.fromEntries(Object.entries(was).filter(([id]) => ids.has(id)));
-  let changed = Object.keys(kept).length !== Object.keys(was).length;
-  for (const w of sp) {
-    if (kept[w.id] || w.name === "~") continue;
-    const uses = (c) => Object.values(kept).filter((v) => v === c).length;
-    kept[w.id] = PALETTE.reduce((best, c) => (uses(c) < uses(best) ? c : best));
+// The space menu's metrics (my-menu's items tab with a title): padding 4 + frame 1 a side,
+// title 26, items 30, separators 9. Items hidden by their git check are left out.
+function spaceMenuHeight(list, title = true) {
+  const seps = list.filter((it) => it[3]?.sep).length;
+  return 2 * (4 + 1) + (title ? 26 : 0) + list.length * 30 + seps * 9;
+}
+// Every space has one colour, a slot 1..6 of the theme's ANSI colours (1-4 mean status in
+// the sidebar, so they are left out). The slot is the space's for good: given the first time
+// it is seen (the lowest free one), changed only by Color…. my-agents is the only writer;
+// it mirrors the map to shared "space.colors" for my-spaces and the menus.
+const SLOT_KEYS = ["ansi5", "ansi6", "ansi9", "ansi12", "ansi11", "ansi10"];
+// Slots 7..18: more hues for Color… (fixed, chosen to sit well on a dark chrome); a new space
+// still gets one of the first six.
+const SLOT_EXTRA = ["#f5a576", "#f7c66b", "#cde77f", "#86d993", "#6fd3e8", "#8fb4ff", "#a99bff", "#e0a3f5", "#f59ac8", "#e8b4a0", "#c9b59a", "#a8b3c2"];
+const SLOT_COUNT = 6 + SLOT_EXTRA.length;
+const SKIP = (w) => w.name === "~" || ["home", "review"].includes(w.name.toLowerCase());
+function keepSlots(sp) {
+  let map;
+  try { map = JSON.parse(localStorage.getItem("spaceColors") ?? "{}") ?? {}; } catch { map = {}; }
+  let changed = false;
+  for (const [id, n] of Object.entries(map)) if (!Number.isInteger(n) || n < 1 || n > SLOT_COUNT) { delete map[id]; changed = true; }
+  const live = sp.filter((w) => !SKIP(w));
+  for (const w of live) {
+    if (map[w.id]) continue;
+    const uses = (n) => live.filter((x) => map[x.id] === n).length;
+    map[w.id] = [1, 2, 3, 4, 5, 6].reduce((best, n) => (uses(n) < uses(best) ? n : best));
     changed = true;
   }
-  if (changed) setShared("space.colors", kept);
+  if (machines().every((m) => m.layout === "ready")) {
+    const ids = new Set(sp.map((w) => w.id));
+    for (const id of Object.keys(map)) if (!ids.has(id)) { delete map[id]; changed = true; }
+  }
+  if (changed) { try { localStorage.setItem("spaceColors", JSON.stringify(map)); } catch {} }
+  if (JSON.stringify(shared("space.colors") ?? {}) !== JSON.stringify(map)) setShared("space.colors", map);
+  return map;
+}
+function mixHex(a, b, p) {
+  const ch = (h, i) => parseInt(String(h).slice(1 + 2 * i, 3 + 2 * i), 16) || 0;
+  return "#" + [0, 1, 2].map((i) => Math.round(p * ch(a, i) + (1 - p) * ch(b, i)).toString(16).padStart(2, "0")).join("");
+}
+const mixCache = {};
+// A slot's two colours: hi (the ANSI colour) and line (hi mixed 60% into the chrome).
+function slotColors(t, slot) {
+  const n = slot ?? 1;
+  const hi = n > 6 ? SLOT_EXTRA[n - 7] : t[SLOT_KEYS[n - 1]] ?? t.muted;
+  const key = `${t.chrome}${hi}`;
+  return { hi, line: (mixCache[key] ??= mixHex(hi, t.chrome, 0.6)) };
 }
 // Which repo lives in which folder (local.json "worktreeRepos"), to join sessions to PRs.
 const LOCAL = readTextFile(`${appHome()}/local.json`)
@@ -43,6 +76,16 @@ function spaceForRepo(repo, sp) {
     ?? ok.find((w) => w.folder && (w.folder === r.dir || w.folder.startsWith(`${r.dir}/`))) ?? null;
 }
 
+// The PR view in front within its tab: a review agent split beside it may hold the zoom.
+function showPrPane(tabId) {
+  const ps = panes().filter((p) => p.tab === tabId);
+  const view = ps.find((p) => p.mod === "pr-diff");
+  if (!view) return;
+  const zoomed = ps.find((p) => p.zoomed);
+  if (zoomed && zoomed.pane !== view.pane) { run("pane.zoom", { pane: zoomed.pane }); run("pane.zoom", { pane: view.pane }); }
+  run("pane.focus", { pane: view.pane });
+}
+
 // Claude on a PR's branch, in a new tab of the space it belongs in: in the worktree that has the
 // branch out, else in the repo, asked to check it out (a worktree in a bare repo) and wait.
 // A PR's view as a tab of the given space (the space of the session working on it): its tab
@@ -58,7 +101,7 @@ function openPrView(p, spaceId) {
     tab = spaces().find((x) => x.id === sp.id)?.tabs.find((tb) => tb.name === name);
   }
   run("space.select", { id: sp.id });
-  if (tab) run("tab.select", { id: tab.id });
+  if (tab) { run("tab.select", { id: tab.id }); showPrPane(tab.id); }
 }
 
 async function startOnBranch(pr, space) {
@@ -193,6 +236,12 @@ const alpha = (c, a) => ((c ?? "").length === 9 ? c.slice(0, 7) : c ?? "#888888"
 // "my-agents.home" goes there (to the tab you left it on), "home:<id>" to one dashboard,
 // "home:next" / "home:prev" step through them. A missing space or tab is made again.
 const HOME = [["agents", "Agents", "pregled"], ["review", "Review", "review-dashboard"], ["tasks", "Tasks", "tasks"], ["worktrees", "Worktrees", "my-worktrees"], ["stats", "Stats", "stats"], ["news", "News", "news"]];
+// my-new's popup, tall enough for its spaces and the agents it last saw installed.
+function openNewMenu(kind = "popup") {
+  const n = spaces().filter((w) => !SKIP(w)).length;
+  // One agent row (Claude Code only) and one row under it (New space).
+  openOverlay({ mod: "my-new", kind, width: 260, height: Math.min(640, 10 + 22 + 28 * n + 11 + 31 + 31 + 11 + 31) });
+}
 function homeSpace() {
   return spaces().find((s) => s.name.toLowerCase() === "home") ?? null;
 }
@@ -366,6 +415,16 @@ function icon(p, size, color) {
 const stepsHidden = new Set(JSON.parse(localStorage.getItem("stepsHidden") ?? "[]"));
 const keepHidden = () => localStorage.setItem("stepsHidden", JSON.stringify([...stepsHidden].slice(-200)));
 
+// The Session panel to the right of a Claude terminal, a third of the width: a split is half
+// and half, so the terminal's border then moves right by a sixth of the tab's width.
+function splitSteps(term) {
+  run("pane.split", { direction: "right", pane: term.pane, mod: "claude-steps", props: { terminal: term.terminal, part: "side" } });
+  const vw = globalThis.window?.viewport_size?.()?.width ?? 0;
+  const side = find(layout(), "sidebar");
+  const tabW = vw - (side && !side.hidden ? (side.size?.px ?? 0) : 0);
+  // Resized once the new pane is there (see afterDraw): Herdr makes it a moment after.
+  if (tabW > 300) globalThis.__stepsResize = { pane: term.pane, tab: term.tab, px: Math.round(tabW / 6), at: Date.now() };
+}
 function toggleSteps() {
   const f = focused();
   if (!f) return;
@@ -374,7 +433,7 @@ function toggleSteps() {
   stepsHidden.delete(f.tab); keepHidden();
   const term = f.app === "claude-code" ? f : panes().find((q) => q.tab === f.tab && q.app === "claude-code");
   if (!term?.terminal) return;
-  run("pane.split", { direction: "right", pane: term.pane, mod: "claude-steps", props: { terminal: term.terminal, part: "side" } });
+  splitSteps(term);
   run("pane.focus", { pane: term.pane });
 }
 
@@ -393,7 +452,7 @@ function autoSteps() {
   if (here.some((q) => q.mod) || here.some((q) => q.zoomed)) return;
   const term = here.find((q) => q.app === "claude-code" && q.terminal);
   if (!term) return;
-  run("pane.split", { direction: "right", pane: term.pane, mod: "claude-steps", props: { terminal: term.terminal, part: "side" } });
+  splitSteps(term);
   run("pane.focus", { pane: f.pane ?? term.pane });
 }
 
@@ -408,6 +467,10 @@ export default class Agents extends View {
         if (c === "steps") toggleSteps();
         if (c === "movetab") moveTab(cx);
         if (c === "home") goHome(null, cx);
+        // cmd-t: the + menu centred (a click on + opens it at the pointer) (which space, then a terminal, Claude or a new space).
+        if (c === "new") openNewMenu("dialog");
+        // cmd-n: a new space, named and coloured first (my-new-space).
+        if (c === "newspace") openOverlay({ mod: "my-new-space", kind: "dialog", width: 380, height: 320 });
         // cmd-shift-b: the keyboard to this list, and back to where it was.
         if (c === "focus") this.toggleFocus(cx);
         if (c === "menuact") this.menuAct(cx);
@@ -423,10 +486,11 @@ export default class Agents extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]"));
     // Sessions woken from Asleep: address -> when; awake for a day, then asleep again if idle.
     try { this.woken = JSON.parse(localStorage.getItem("woken") ?? "{}") ?? {}; } catch { this.woken = {}; }
+    try { this.serversOpen = localStorage.getItem("serversOpen") === "1"; } catch { this.serversOpen = false; }
     // The critter's frames, where Herdr looks for icons (a new file in the linked mod is not seen until restart).
     // Sidebar A's icons, at 18 and 14 (two files each: svg() can't set the stroke).
     for (const n of ["plus", "server", "search", "settings", "agents", "compare", "tasks", "branch", "stats", "news"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/sb/18/${n}.svg`, `${appHome()}/icons/sb18-${n}.svg`]).catch(() => {});
-    for (const n of ["plus", "chev-d", "chev-r", "refresh", "pr", "x", "check"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/sb/14/${n}.svg`, `${appHome()}/icons/sb14-${n}.svg`]).catch(() => {});
+    for (const n of ["plus", "chev-d", "chev-r", "chev-u", "refresh", "pr", "x", "check"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/sb/14/${n}.svg`, `${appHome()}/icons/sb14-${n}.svg`]).catch(() => {});
     for (const n of ["home-agents", "home-tasks", "home-stats", "home-news"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/${n}.svg`, `${appHome()}/icons/my-agents-${n}.svg`]).catch(() => {});
     for (const n of ["work-a", "cheer", "wave", "arm-up", "arm-out", "nap"]) exec("cp", ["-n", `${appHome()}/mods/my-agents/crab-${n}.svg`, `${appHome()}/icons/my-agents-crab-${n}.svg`]).catch(() => {});
     this.pressed = null;
@@ -450,6 +514,8 @@ export default class Agents extends View {
     // Names: on any change of tabs, agents or names (see render), and every 6 s for Claude's own
     // name (a file), while the window is seen.
     cx.timer.every(6000, (cx) => { if (window()?.visible !== false) { this.syncNames(cx); this.rejoin(cx); } });
+    cx.timer.every(10000, (cx) => { if (window()?.visible !== false) this.scanServers(cx); });
+    cx.timer.after(500, (cx) => this.scanServers(cx));
     // Renaming from the sidebar: a double-click on a row.
     this.renaming = null;
     this.nameInput = InputState.new({ placeholder: "Session name" });
@@ -478,7 +544,7 @@ export default class Agents extends View {
   }
 
   saveFolded() {
-    localStorage.setItem("folded", JSON.stringify([...this.folded].filter((id) => id.startsWith("sp-") || id === "pinned" || id === "asleep")));
+    localStorage.setItem("folded", JSON.stringify([...this.folded].filter((id) => id.startsWith("sp-") || ["pinned", "asleep", "servers"].includes(id))));
   }
 
   // The review chip: where the review is; on an approved one under the pointer, Close.
@@ -620,6 +686,22 @@ export default class Agents extends View {
   }
 
   // Sessions joined to your PRs, worked out off the draw (it reads files and asks git).
+  // The dev servers listening here (servers.py), every 10 s while the window is seen.
+  scanServers(cx) {
+    if (this.scanning) return;
+    this.scanning = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", ["-I", `${appHome()}/mods/my-agents/servers.py`]);
+        const got = JSON.parse(r.stdout || "null");
+        const sig = (x) => JSON.stringify((x?.servers ?? []).map((v) => [v.port, v.pid, v.up, v.branch, v.terminal]));
+        if (got && sig(got) !== sig(this.servers)) { this.servers = got; cx.notify(); }
+        else if (got) this.servers = got;
+      } catch {}
+      this.scanning = false;
+    });
+  }
+
   rejoin(cx) {
     if (this.joining) return;
     this.joining = true;
@@ -640,7 +722,7 @@ export default class Agents extends View {
   // A plain scroll area only reveals a child, so the middle is reached by revealing the right
   // neighbour: the row whose edge lands where the cursor's row would sit centred.
   centerCursor() {
-    const h = this.rowH ?? [], gap = 3, top = 4;
+    const h = this.rowH ?? [], gap = 0, top = 4;
     const at = this.cursorChild;
     if (at == null || at < 0 || !h.length) return;
     const y = (i) => top + h.slice(0, i).reduce((n, x) => n + (x ?? 0) + gap, 0);
@@ -666,6 +748,77 @@ export default class Agents extends View {
     cx?.notify();
   }
 
+  // The space menu (my-menu's items tab with a title): at the pointer when there is one.
+  openSpaceMenu(w, pos) {
+    const t = theme();
+    const slots = shared("space.colors") ?? {};
+    const { hi } = slotColors(t, slots[w.id]);
+    const id = `sp-${w.id}`;
+    const empty = (this.spaceCounts?.[w.id] ?? 0) === 0;
+    const folded = this.folded.has(id);
+    const mod = "my-agents";
+    const items = [
+      empty ? ["Select", "space.select", { id: w.id }, { hint: "click" }]
+        : [folded ? "Expand" : "Collapse", "act", { mod, do: "fold", space: w.id }, { hint: "click" }],
+      ["Collapse the others", "act", { mod, do: "foldOthers", space: w.id }],
+      [`New tab in ${w.name}`, "tab.new", { space: w.id }, { hintFor: "tab.new" }],
+      ["Color…", "submenu", {}, { sep: true, grid: Array.from({ length: SLOT_COUNT }, (_, i) => ({ color: slotColors(t, i + 1).line, check: slots[w.id] === i + 1,
+        act: { mod, do: "colour", space: w.id, slot: i + 1 } })) }],
+      ["Rename space…", "space.rename", { id: w.id }],
+      ["New worktree", "worktree", { space: w.id, action: "new" }, { sep: true, git: "repo" }],
+      ["Open worktree", "worktree", { space: w.id, action: "open" }, { git: "repo" }],
+      ["Remove worktree", "worktree", { space: w.id, action: "remove" }, { git: "linked" }],
+      ["Close space", "space.close", { id: w.id }, { sep: true }],
+    ];
+    const at = pos ? { x: pos.x + 6, y: pos.y } : null;
+    openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: spaceMenuHeight(items), ...(at ? { at } : {}),
+      props: { tab: "items", items, title: w.name.toUpperCase(), titleColor: hi, space: w.id, anchor: at } });
+  }
+
+  // A line let go: no move since the press folds or unfolds (an empty space is selected); a
+  // drag from another space's line moves that space here; a session dragged here moves.
+  lineUp(w, cx) {
+    const was = this.pressed, moved = this.moved;
+    if (this.dragAgent) { this.dropOn(w, cx); return; }
+    this.pressed = null; this.over = null; this.moved = false;
+    if (was && was !== w.id) {
+      const i = spaces().findIndex((x) => x.id === w.id);
+      if (i >= 0) run("space.move", { id: was, index: i + 1 });
+    } else if (was === w.id && !moved) {
+      if ((this.spaceCounts?.[w.id] ?? 0) === 0) run("space.select", { id: w.id });
+      else this.toggleSpace(w.id);
+    }
+    cx.notify();
+  }
+
+  toggleSpace(spaceId) {
+    const id = `sp-${spaceId}`;
+    this.folded.has(id) ? this.folded.delete(id) : this.folded.add(id);
+    this.saveFolded();
+    this.flagFor = null;
+  }
+
+  // The pointer on a space's line: it widens and brightens at once; the flag after 250 ms.
+  // Leaving: the flag goes 100 ms after the pointer has left both the line and the flag.
+  lineHover(spaceId, child, on, cx) {
+    if (on) {
+      this.lineHot = spaceId;
+      this.hoverLine = spaceId;
+      this.flagChild = child;
+      cx.timer.after(250, (cx) => { if (this.lineHot === spaceId && this.flagFor !== spaceId) { this.flagFor = spaceId; cx.notify(); } });
+    } else if (this.lineHot === spaceId) {
+      this.lineHot = null;
+      cx.timer.after(100, (cx) => {
+        if (this.lineHot === spaceId || this.flagHot) return;
+        if (this.hoverLine === spaceId) this.hoverLine = null;
+        if (this.flagFor === spaceId) this.flagFor = null;
+        cx.notify();
+      });
+      if (this.flagFor !== spaceId) this.hoverLine = null;
+    }
+    cx.notify();
+  }
+
   // A right-click menu's choice (my-menu hands it back through shared "menu.act").
   menuAct(cx) {
     const m = shared("menu.act");
@@ -679,12 +832,28 @@ export default class Agents extends View {
     if (m.do === "copy") exec("sh", ["-c", 'printf %s "$1" | LANG=en_US.UTF-8 pbcopy', "sh", m.text]).catch(() => {});
     if (m.do === "close") run("tab.close", { id: m.tab });
     if (m.do === "wake") this.wake(m.address, cx);
+    if (m.do === "armStop" && m.pid) { this.stopArm = { pid: m.pid, at: Date.now() }; this.serversOpen = true; cx.timer.after(4100, (cx) => cx.notify()); }
+    if (m.do === "stopServer" && m.pid) { exec("kill", ["-TERM", String(m.pid)]).catch(() => {}); cx.timer.after(1500, (cx) => this.scanServers(cx)); }
+    if (m.do === "showTerminal" && m.terminal) { const q = panes().find((x) => x.terminal === m.terminal); if (q) showPane(q.pane); }
+    if (m.do === "fold" && m.space) this.toggleSpace(m.space);
+    if (m.do === "foldOthers" && m.space) {
+      for (const w of spaces()) if (!SKIP(w)) { const id = `sp-${w.id}`; if (w.id === m.space) this.folded.delete(id); else this.folded.add(id); }
+      this.saveFolded();
+    }
+    if (m.do === "colour" && m.space && m.slot) {
+      let map;
+      try { map = JSON.parse(localStorage.getItem("spaceColors") ?? "{}") ?? {}; } catch { map = {}; }
+      map[m.space] = m.slot;
+      try { localStorage.setItem("spaceColors", JSON.stringify(map)); } catch {}
+      setShared("space.colors", map);
+    }
+    cx.notify();
   }
 
   // The menu for a row: what it can do, then (for a session) where its tab can move.
   rowMenu(entries) {
     const items = entries.filter(Boolean).map(([label, d]) => d.url ? [label, "open-url", { url: d.url }] : d.move ? [label, "move-tab", d.move] : [label, "act", { mod: "my-agents", ...d }]);
-    openOverlay({ mod: "my-menu", kind: "popup", width: 240, height: 12 + items.length * 30, props: { tab: "items", items } });
+    openOverlay({ mod: "my-menu", kind: "popup", width: 240, height: menuHeight(items), props: { tab: "items", items } });
   }
 
   // A drop on a space (its header or any of its rows): a space dragged there moves to its
@@ -745,17 +914,25 @@ export default class Agents extends View {
       g: () => { if (Date.now() - (this.lastG ?? 0) < 1000) { this.cur = 0; this.lastG = 0; } else this.lastG = Date.now(); },
       enter: () => {
         if (!it) return;
+        if (it.kind === "space") { if (it.empty) run("space.select", { id: it.g.space.id }); else { this.toggleSpace(it.g.space.id); this.jumpToSpaceFirst = it.g.id; } return; }
         if (it.kind === "pr") openPrView(it.pr, it.g.space?.id);
         else if (it.kind === "agent") { if (it.asleep) this.wake(it.a.address, cx); showPane(prPaneOf(it.a)?.pane ?? it.a.pane); }
         else if (it.g.space) run("space.select", { id: it.g.space.id });
       },
-      space: () => { if (!it) return; if (it.kind === "group") fold(it.g.id); else if (it.subs) fold(it.a.address); },
-      h: () => { if (!it) return; if (it.kind === "group") { if (!this.folded.has(it.g.id)) fold(it.g.id); } else this.cur = Math.max(0, headOf(it)); },
+      space: () => { if (!it) return; if (it.kind === "space") act.enter(); else if (it.kind === "group") fold(it.g.id); else if (it.subs) fold(it.a.address); },
+      // h: fold the row's space (the cursor goes to its folded row); on Pinned/Other/Asleep
+      // headers, as before.
+      h: () => {
+        if (!it) return;
+        if (it.kind === "group") { if (!this.folded.has(it.g.id)) fold(it.g.id); return; }
+        if (it.g?.space && it.kind !== "space") { this.toggleSpace(it.g.space.id); this.jumpToSpace = it.g.id; return; }
+        if (!it.g?.space) this.cur = Math.max(0, headOf(it));
+      },
       l: () => { if (!it) return; if (it.kind === "group" && this.folded.has(it.g.id)) fold(it.g.id); else act.enter(); },
       r: () => {
         if (!it) return;
         if (it.kind === "agent" && !prPaneOf(it.a)) { this.renameByKeys = true; this.startRename(it.a, it.name, cx); }
-        else if (it.kind === "group" && it.g.space) run("space.rename", { id: it.g.space.id });
+        else if (it.kind === "space") run("space.rename", { id: it.g.space.id });
       },
       c: () => { if (it?.kind === "pr") startOnBranch(it.pr, it.g.space); },
       w: () => { if (it?.asleep) this.wake(it.a.address, cx); },
@@ -766,11 +943,11 @@ export default class Agents extends View {
         const w = it?.g?.space;
         if (!w) return;
         run("space.select", { id: w.id });
-        cx.timer.after(120, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }));
+        cx.timer.after(120, () => openNewMenu());
       },
-      m: () => { if (it?.kind === "group" && it.g.space) openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: it.g.space.id } } }); },
-      J: () => { const w = it?.kind === "group" && it.g.space; const i = w ? sp.findIndex((x) => x.id === w.id) : -1; if (i >= 0 && i < sp.length - 1) run("space.move", { id: w.id, index: i + 2 }); },
-      K: () => { const w = it?.kind === "group" && it.g.space; const i = w ? sp.findIndex((x) => x.id === w.id) : -1; if (i > 0) run("space.move", { id: w.id, index: i }); },
+      m: () => { if (it?.g?.space) this.openSpaceMenu(it.g.space, null); },
+      J: () => { const w = it?.g?.space; const i = w ? sp.findIndex((x) => x.id === w.id) : -1; if (i >= 0 && i < sp.length - 1) run("space.move", { id: w.id, index: i + 2 }); },
+      K: () => { const w = it?.g?.space; const i = w ? sp.findIndex((x) => x.id === w.id) : -1; if (i > 0) run("space.move", { id: w.id, index: i }); },
       c: () => {
         if (it?.kind !== "agent" || !it.approved) return;
         const armed = this.closeArm?.address === it.a.address && Date.now() - this.closeArm.at < 3000;
@@ -970,6 +1147,15 @@ export default class Agents extends View {
     cx.timer.after(0, (cx) => {
       this.afterQueued = false;
       autoSteps();
+      // A Session panel just split off: move the terminal's border so the panel is a third.
+      const rz = globalThis.__stepsResize;
+      if (rz) {
+        if (Date.now() - rz.at > 5000) globalThis.__stepsResize = null;
+        else if (panes().some((q) => q.tab === rz.tab && q.mod === "claude-steps")) {
+          globalThis.__stepsResize = null;
+          run("pane.resize", { direction: "right", pane: rz.pane, px: rz.px });
+        }
+      }
       this.syncTabBar();
       const ags = agents();
       const names = `${spaces().flatMap((sp) => sp.tabs.map((tb) => `${tb.id}:${tb.name}`)).join("|")}#${ags.map((a) => a.address).join(",")}#${terminals().map((x) => x.labels?.["my.name"] ?? "").join(",")}`;
@@ -1073,6 +1259,20 @@ export default class Agents extends View {
     const mono = "JetBrains Mono";
     // Line 2 of a work row: the PR's checks dot and number (a stack: one dot per PR, base
     // first), then its branch, mono, right-aligned.
+    // A PR's state as small chips: threads waiting on you, threads to resolve, top-level comments
+    // with no reply, approvals. Used on PR rows and on a single PR's work row.
+    const prChips = (p) => {
+      const chip = (text, bg, fg, border) => div().flex_none().h(18).px(6).flex().items_center().rounded(4)
+        .when(Boolean(bg), (x) => x.bg(bg)).when(Boolean(border), (x) => x.border_1().border_color(border))
+        .text_size(10.5).font_semibold().text_color(fg).child(text);
+      const out = [];
+      const todo = p.todoThreads ?? p.openThreads ?? 0;
+      if (todo > 0) out.push(chip(`${todo} open`, alpha(t.working, "24"), t.working));
+      if ((p.repliedThreads ?? 0) > 0) out.push(chip(`${p.repliedThreads} to resolve`, null, alpha(t.working, "cc"), alpha(t.working, "66")));
+      if ((p.topOpen ?? 0) > 0) out.push(chip(`${p.topOpen} comment${p.topOpen === 1 ? "" : "s"}`, t.hover, t.muted));
+      if ((p.approvals ?? 0) > 0) out.push(chip(`✓ ${p.approvals}`, alpha(t.ansi2, "24"), t.ansi2));
+      return out;
+    };
     const prLine = (prs, branch, key) => h_flex().h(16).gap(6).items_center().text_size(11.5).text_color(t.dim).min_w(0)
       .child(h_flex().id(`wr-dots-${key}`).flex_none().gap(prs.length > 1 ? 2 : 5).items_center()
         .when(prs.length > 1, (e) => e.cursor_pointer().tooltip(`${prs.map((p) => `#${p.number}`).join(", ")} · click to fold or show them`).on_mouse_down("left", (_e, cx) => {
@@ -1083,6 +1283,7 @@ export default class Agents extends View {
         }))
         .children(prs.map((p) => div().size(6).flex_none().rounded(3).bg(p.draft ? t.dim : ciColor(p.ci))))
         .when(prs.length === 1, (e) => e.child(div().child(`#${prs[0].number}`))))
+      .when(prs.length === 1, (e) => e.child(h_flex().flex_none().gap(4).items_center().children(prChips(prs[0]))))
       .child(div().flex_1().min_w(0).truncate().flex().justify_end().font_family(mono).text_size(11).child(branch ?? ""));
     // A stack's PRs under its work row, when opened (click on the dots).
     // A pushed branch with no PR yet: a grey ring, its name, "no PR".
@@ -1102,7 +1303,7 @@ export default class Agents extends View {
       const cell = (text, color, w) => h_flex().flex_none().w(w).items_center().justify_end().text_size(11).text_color(color).when(Boolean(text), (x) => x.child(div().child(text)));
       return h_flex().id(`wp-${p.repo}-${p.number}`).h(28).px(6).gap(7).items_center().rounded(5).text_size(12).cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .tooltip(`#${p.number} · click opens the PR here · right-click for more`)
+        .tooltip(`#${p.number} · ${(p.todoThreads ?? p.openThreads) ? `${p.todoThreads ?? p.openThreads} open thread${(p.todoThreads ?? p.openThreads) === 1 ? "" : "s"} waiting on you · ` : ""}${p.repliedThreads ? `${p.repliedThreads} answered, still to resolve · ` : ""}${p.topOpen ? `${p.topOpen} top-level comment${p.topOpen === 1 ? "" : "s"} with no reply from you after · ` : ""}${theirs} comment${theirs === 1 ? "" : "s"} from others, ${mine} yours · ${p.approvals ?? 0} approval${p.approvals === 1 ? "" : "s"} · click opens the PR here · right-click for more`)
         .on_click(() => openPrView(p, spaceId))
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
@@ -1115,10 +1316,10 @@ export default class Agents extends View {
         .child(div().flex_none().font_semibold().text_color(t.dim).child(`#${p.number}`))
         .child(div().flex_1().min_w(0).truncate().font_medium().text_color(p.draft ? t.muted : t.foreground).child(String(p.title).replace(/^(\s*\[[^\]]*\]\s*)+/, "")))
         .when(Boolean(p.draft), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("draft")))
-        .child(h_flex().flex_none().gap(2)
-          .child(cell(theirs > 0 ? String(theirs) : "", p.openThreads > 0 ? t.foreground : t.muted, 16))
-          .child(cell(mine > 0 ? `↩${mine}` : "", t.dim, 22))
-          .child(cell(p.approvals > 0 ? `✓${p.approvals}` : "", t.ansi2, 20)));
+        // Two signals that mean something at a glance, as labelled chips: threads still open (what
+        // is left for you) and approvals. Comment counts are in the tooltip.
+        .child(h_flex().flex_none().gap(4).items_center()
+          .children(prChips(p)));
     }));
     // A session's menu: open it (and its PR), rename, move its tab to another space, close it.
     const sessionMenu = (a, name, jn) => [
@@ -1140,10 +1341,13 @@ export default class Agents extends View {
         .on_hover((on, cx) => { if (on) this.hovered = a.address; else if (this.hovered === a.address) this.hovered = null; cx.notify(); })
         .on_click((_e, cx) => { this.wake(a.address, cx); showPane(a.pane); })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.rowMenu([["Wake for a day", { do: "wake", address: a.address }], ...sessionMenu(a, name, null)]); })
+        // Its space: a tick in the gutter in the space's colour (bright under the pointer).
+        .relative()
+        .child(div().absolute().top(8).left(-9).w(4).h(14).rounded(2).bg(slotColors(t, slots[a.space]).line))
         .child(div().w(22).h(18).flex_none().opacity(0.7).child(this.crab(t, a)))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.muted).child(name))
-        // Its space as a quiet chip; Wake takes its place on the row under the pointer or keys.
-        .when(!hot, (e) => e.child(div().flex_none().h(18).px(6).flex().items_center().rounded(4).bg(t.hover).text_size(10).font_semibold().text_color(t.dim).child(String(a.space_name ?? "").toUpperCase())))
+        // At rest its idle age; Wake takes its place under the pointer or the keys.
+        .when(!hot, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - this.since(a)))))
         .when(hot, (e) => e.child(div().id(`wake-${a.address}`).flex_none().h(22).px(8).gap(5).flex().items_center().rounded(5).border_1().border_color(t.border)
           .text_size(11.5).text_color(t.muted).hover((x) => x.bg(t.border).text_color(t.foreground))
           .tooltip("Back among its space's sessions for a day · w")
@@ -1316,7 +1520,7 @@ export default class Agents extends View {
 
     // A group per space, in the spaces' own order, those without agents too (Home).
     const sp = spaces();
-    keepColors(sp);
+    const slots = keepSlots(sp);
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
     // Home is the dashboards' space: they have their own row of icons above (homeRow).
     // Sidebar A: Home has the dashboards' row; the review space's agents show in Review below.
@@ -1425,7 +1629,7 @@ export default class Agents extends View {
           .on_mouse_down("left", (_e, cx) => {
             cx.stop_propagation();
             run("space.select", { id: w.id });
-            cx.timer.after(120, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }));
+            cx.timer.after(120, () => openNewMenu());
           })
           .child(svg("icons/sb14-plus.svg").size(14))))
         .when(g.members.length + (g.prs?.length ?? 0) > 0, (el) => el.child(div().id(`fold-${g.id}`).flex_none().size(22).flex().items_center().justify_center().rounded(4).text_color(this.hoverHead === g.id ? t.foreground : t.dim)
@@ -1511,26 +1715,181 @@ export default class Agents extends View {
       if (!keysHere || idx !== this.cur) return el;
       // The ring sits on the row itself: a header's top margin (8, none for the first) and
       // bottom margin (2) are outside it, and its corners match the header's (6).
-      const head = item.kind === "group";
-      const topGap = head ? (item.g.first ? 0 : 8) : 0, bottomGap = head ? 2 : 0;
-      const ringed = div().relative().child(el).child(div().absolute().left(0).right(0).top(topGap).bottom(bottomGap).rounded(head ? 6 : 8).border_1().border_color(t.accent ?? t.foreground));
+      // The ring sits on the row itself: a header's own top margin is outside it; a collapsed
+      // space row and a header are rounded 6, other rows 8.
+      const head = item.kind === "group", round6 = head || item.kind === "space";
+      const topGap = head ? (item.g.asleep ? 8 : 8) : 0, bottomGap = head && item.g.asleep ? 2 : 0;
+      const ringed = div().relative().child(el).child(div().absolute().left(0).right(0).top(topGap).bottom(bottomGap).rounded(round6 ? 6 : 8).border_1().border_color(t.accent ?? t.foreground));
       markEls[idx] = ringed;
       return ringed;
     };
-    const rows = collapsed
-      ? groups.flatMap((g) => [...(g.space ? [spaceLetter(g.space)] : []), ...g.members.flatMap(withKids)])
-      : groups.flatMap((g) => [
-          mark(g.space ? spaceHeader(g) : header(g), { kind: "group", g }),
-          ...(this.folded.has(g.id) ? [] : g.members.flatMap((a, i) => {
-            if (g.asleep) return [mark(sleeperRow(a, keysHere && nav.length === this.cur), { kind: "agent", a, g, name: custom.get(a.address) ?? label(a), subs: false, approved: false, asleep: true })];
-            const jn = joined.get(a.address);
-            if (jn) { const [w0, ...more] = workRow(a, jn); return [mark(w0, { kind: "agent", a, g, name: custom.get(a.address) ?? label(a), subs: false, approved: false }), ...more]; }
+    // ---- Spaces as lines ------------------------------------------------------------------
+    // A space is its rows with a line in its colour in the gutter on their left; folded or
+    // empty, one 26 px row. Each row sits in a wrapper that draws its stretch of the line.
+    const ease = { duration: 150, easing: "ease-out" };
+    this.spaceCounts = {};
+    for (const g of groups) if (g.space) this.spaceCounts[g.space.id] = g.members.length + (g.prs?.length ?? 0);
+    const rows = [];
+    // The line's stretch beside one wrapper: a 10 px target, the rest line and the bright line
+    // stacked (width and left animate, the colour cross-fades by opacity).
+    // Only the line's two ends are rounded (the first wrapper's top, the last's bottom), so the
+    // stretches meet as one line.
+    const lineSeg = (w, childAt, first = true, last = true) => {
+      const { hi, line } = slotColors(t, slots[w.id]);
+      const on = this.hoverLine === w.id;
+      // One colour always (the space's line colour); the pointer only makes it a little wider.
+      // The target is the gutter itself (14 wide, off the rows, so a row never lights up from
+      // it); under the pointer the gutter gets a soft pill of the line's colour round the line.
+      void hi;
+      const bar = div().absolute().top(0).bottom(0).bg(line)
+        .when(first, (x) => x.rounded_tl(2).rounded_tr(2)).when(last, (x) => x.rounded_bl(2).rounded_br(2))
+        .left(on ? 10 : 11).w(on ? 6 : 4)
+        .transition("width", ease).transition("left", ease);
+      // The whole 20 px gutter is the target: the space left of the line counts too.
+      return div().id(`ln-${w.id}-${childAt}`).absolute().left(-20).top(0).bottom(0).w(20).cursor_pointer()
+        .on_hover((h, cx) => this.lineHover(w.id, childAt, h, cx))
+        .on_mouse_move((e, cx) => {
+          this.flagLocalY = e.local_position?.y ?? 0;
+          if (this.pressed !== null && this.over !== w.id) { this.over = w.id; this.moved = true; cx.notify(); }
+          if (this.dragAgent && this.dropSpace !== w.id) { this.dropSpace = w.id; cx.notify(); }
+        })
+        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.pressed = w.id; this.over = w.id; this.moved = false; this.dragAgent = null; })
+        .on_mouse_up("left", (_e, cx) => { cx.stop_propagation(); this.lineUp(w, cx); })
+        .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.openSpaceMenu(w, e.position); })
+        // Opaque (the line mixed into the chrome), so the stretches meet without seams where
+        // a see-through fill would double up at their edges.
+        .child(div().absolute().left(5).w(16).top(0).bottom(0).bg(mixHex(line, t.chrome, 0.22)).opacity(on ? 1 : 0).transition("opacity", ease)
+          .when(first, (x) => x.rounded_tl(6).rounded_tr(6)).when(last, (x) => x.rounded_bl(6).rounded_br(6)))
+        .child(bar);
+    };
+    // One row of a space in its wrapper: the gaps, the line, the hover wash, the drop marks.
+    const wrapRow = (g, el, k, n, firstSpace, opts = {}) => {
+      const w = g.space;
+      const { hi } = slotColors(t, slots[w.id]);
+      const on = this.hoverLine === w.id;
+      const first = k === 0, last = k === n - 1;
+      const childAt = rows.length;
+      const i = sp.findIndex((x) => x.id === w.id);
+      const from = this.pressed === null ? -1 : sp.findIndex((x) => x.id === this.pressed);
+      const target = this.pressed !== null && this.moved && this.over === w.id && this.pressed !== w.id;
+      return div().id(`sw-${w.id}-${k}`).relative().flex_none()
+        .when(first && !firstSpace, (e) => e.mt(12))
+        .when(!last, (e) => e.pb(3))
+        .when(this.pressed === w.id && this.moved, (e) => e.opacity(0.5))
+        // The wash: one rounded block over the whole space while its line is hovered.
+        // (No wash over the rows while the line is hovered: the gutter shows it.)
+        .when(Boolean(this.dragAgent) && this.dropSpace === w.id && this.dragAgent.space !== w.id, (e) => e.child(div().absolute().left(0).right(0).top(0).bottom(0).rounded(8).bg(alpha(t.accent ?? t.foreground, "2e"))))
+        .child(el)
+        // The session in front: its own stretch of the line in the bright colour, a flat wash.
+        .when(Boolean(opts.focused), (e) => e
+          .child(div().absolute().left(0).right(0).top(0).bottom(last ? 0 : 3).rounded(8).bg(alpha(hi, "14")))
+        )
+        .child(lineSeg(w, childAt, first, last))
+        .when(target && first && from > i, (e) => e.child(div().absolute().left(0).right(0).top(0).h(2).bg(t.accent)))
+        .when(target && last && from < i, (e) => e.child(div().absolute().left(0).right(0).bottom(0).h(2).bg(t.accent)));
+    };
+    // A folded or empty space: one row with its name in its colour.
+    const collapsedRow = (g) => {
+      const w = g.space;
+      const { hi } = slotColors(t, slots[w.id]);
+      const n = g.members.length + (g.prs?.length ?? 0);
+      const empty = n === 0;
+      const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+      const dot = top === "blocked" ? t.blocked : top === "done" ? t.done : top === "working" ? t.working : null;
+      const hot = this.hoverCollapsed === g.id;
+      const stateWord = top === "blocked" ? "needs you" : top === "done" ? "done" : top === "working" ? "working" : null;
+      const tip = empty ? `${w.name} · no sessions · click to select`
+        : `${w.name} · ${n} session${n === 1 ? "" : "s"}${stateWord ? `, ${g.members.filter((a) => a.status === top).length} ${stateWord}` : ""} · click to open`;
+      const tool = (id, icon, tipText, fn) => div().id(id).size(20).flex().items_center().justify_center().rounded(5).text_color(t.muted)
+        .hover((x) => x.bg(t.raised).text_color(t.foreground)).tooltip(tipText)
+        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); fn(cx); cx.notify(); })
+        .child(svg(`icons/sb14-${icon}.svg`).size(14));
+      return h_flex().id(`cr-${g.id}`).relative().h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer()
+        .bg(alpha(hi, "12")).hover((x) => x.bg(alpha(hi, "1f")))
+        .tooltip(tip)
+        .on_hover((h, cx) => { this.hoverCollapsed = h ? g.id : this.hoverCollapsed === g.id ? null : this.hoverCollapsed; cx.notify(); })
+        .on_mouse_move((_e, cx) => {
+          if (this.pressed !== null && this.over !== w.id) { this.over = w.id; this.moved = true; cx.notify(); }
+          if (this.dragAgent && this.dropSpace !== w.id) { this.dropSpace = w.id; cx.notify(); }
+        })
+        .on_mouse_up("left", (_e, cx) => {
+          if (this.dragAgent || (this.pressed && this.pressed !== w.id)) { this.dropOn(w, cx); return; }
+          if (empty) run("space.select", { id: w.id }); else this.toggleSpace(w.id);
+          cx.notify();
+        })
+        .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.openSpaceMenu(w, e.position); })
+        .child(div().flex_1().min_w(0).truncate().text_size(10.5).font_semibold().text_color(hi).child(w.name.toUpperCase()))
+        .when(!empty && Boolean(dot), (e) => e.child(div().size(6).flex_none().rounded(3).bg(dot)))
+        .when(!empty, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(String(n))))
+        .when(hot, (e) => e.child(h_flex().absolute().top(1).right(2).p(1).gap(1).rounded(7).border_1().border_color(t.border).bg(t.popover)
+          .when(!empty, (x) => x.child(tool(`cr-open-${g.id}`, "chev-d", `Expand ${w.name}`, () => this.toggleSpace(w.id))))));
+    };
+
+    if (collapsed) {
+      rows.push(...groups.flatMap((g) => [...(g.space ? [spaceLetter(g.space)] : []), ...g.members.flatMap(withKids)]));
+    } else {
+      let seenSpace = false;
+      for (const g of groups) {
+        if (!g.space) {
+          // Pinned, Other, Asleep: their header and rows as built, 3 apart.
+          const head = mark(header(g), { kind: "group", g });
+          rows.push(div().pb(3).child(head));
+          if (markEls.at(-1) === head) markEls[markEls.length - 1] = rows.at(-1);
+          if (this.folded.has(g.id)) continue;
+          for (const [i, a] of g.members.entries()) {
+            let made;
+            if (g.asleep) made = [mark(sleeperRow(a, keysHere && nav.length === this.cur), { kind: "agent", a, g, name: custom.get(a.address) ?? label(a), subs: false, approved: false, asleep: true })];
+            else { const [first, ...subs] = withKids(a, i); made = [mark(first, { kind: "agent", a, g, name: custom.get(a.address) ?? label(a), subs: subs.length > 0, approved: false }), ...subs]; }
+            for (const el of made) {
+              const box = div().pb(3).child(el);
+              const at = markEls.indexOf(el);
+              if (at >= 0) markEls[at] = box;
+              rows.push(box);
+            }
+          }
+          continue;
+        }
+        const firstSpace = !seenSpace;
+        seenSpace = true;
+        const n = g.members.length + (g.prs?.length ?? 0);
+        // Folded or empty: one row.
+        if (n === 0 || this.folded.has(g.id)) {
+          const el = mark(collapsedRow(g), { kind: "space", g, empty: n === 0 });
+          const box = wrapRow(g, el, 0, 1, firstSpace);
+          markEls[markEls.indexOf(el)] = box;
+          rows.push(box);
+          if (this.jumpToSpace === g.id) { this.cur = nav.length - 1; this.jumpToSpace = null; }
+          continue;
+        }
+        // Expanded: every row of the space, each in its wrapper.
+        const made = [];
+        for (const [i, a] of g.members.entries()) {
+          const jn = joined.get(a.address);
+          const name = custom.get(a.address) ?? label(a);
+          if (jn) {
+            const [w0, ...more] = workRow(a, jn);
+            made.push({ el: mark(w0, { kind: "agent", a, g, name, subs: false, approved: false }), focused: a.focused });
+            for (const x of more) made.push({ el: x });
+          } else {
             const [first, ...subs] = withKids(a, i);
-            const name = custom.get(a.address) ?? label(a);
-            return [mark(first, { kind: "agent", a, g, name, subs: subs.length > 0 || this.tree(all, a.address).length > 0, approved: Boolean(prPaneOf(a)) && Object.entries(shared("review.mine") ?? {}).some(([k, v]) => v?.state === "APPROVED" && k.endsWith(`#${((a.tab_name ?? "").match(/#(\d+)/) ?? [])[1]}`)) }), ...subs];
-          })),
-          ...(this.folded.has(g.id) ? [] : (g.prs ?? []).flatMap((p) => { const [r0, ...more] = prRow(p, g.space); return [mark(r0, { kind: "pr", pr: p.group?.at(-1) ?? p, g }), ...more]; })),
-        ]);
+            made.push({ el: mark(first, { kind: "agent", a, g, name, subs: subs.length > 0 || this.tree(all, a.address).length > 0, approved: Boolean(prPaneOf(a)) && Object.entries(shared("review.mine") ?? {}).some(([k, v]) => v?.state === "APPROVED" && k.endsWith(`#${((a.tab_name ?? "").match(/#(\d+)/) ?? [])[1]}`)) }), focused: a.focused });
+            for (const x of subs) made.push({ el: x });
+          }
+        }
+        for (const p of g.prs ?? []) {
+          const [r0, ...more] = prRow(p, g.space);
+          made.push({ el: mark(r0, { kind: "pr", pr: p.group?.at(-1) ?? p, g }) });
+          for (const x of more) made.push({ el: x });
+        }
+        if (this.jumpToSpaceFirst === g.id) { this.cur = nav.findIndex((x) => x.g === g); this.jumpToSpaceFirst = null; }
+        made.forEach((m, k) => {
+          const box = wrapRow(g, m.el, k, made.length, firstSpace, { focused: m.focused });
+          const at = markEls.indexOf(m.el);
+          if (at >= 0) markEls[at] = box;
+          rows.push(box);
+        });
+      }
+    }
     if (this.cur === -1) this.cur = 0;
     this.nav = nav;
     // j/k keep the cursor's row in view: its place among the list's children.
@@ -1564,7 +1923,63 @@ export default class Agents extends View {
           // Only Tasks has a badge (quiet); Review's requests live in the Review section below.
           .when(n > 0 && id === "tasks", (el) => el.child(div().absolute().top(1).right(0).min_w(13).h(13).px(3).rounded(7).bg(alpha(t.working, "33"))
             .flex().items_center().justify_center().text_size(9).font_semibold().text_color(t.working).child(String(n))));
-      }));
+      }))
+      // New: which space, then a terminal or an agent (my-new), or a new space.
+      .child(div().id("hm-new").h(32).when(vertical, (e) => e.w(32).flex_none()).when(!vertical, (e) => e.flex_1()).flex().items_center().justify_center().rounded(7).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip("New tab or space")
+        .on_click(() => openNewMenu())
+        .child(svg("icons/sb18-plus.svg").size(18).text_color(t.muted)));
+
+    // Servers: the dev servers listening here, a block of its own at the foot (right above
+    // Review). One line by default: its count and ports; open, every server as a row.
+    const servers = this.servers?.servers ?? [];
+    const srvOpen = this.serversOpen ?? false;
+    const srvRow = (v) => {
+      const r = REPO_DIRS.find((x) => v.cwd === x.dir || v.cwd.startsWith(`${x.dir}/`));
+      const rest = r ? v.cwd.slice(r.dir.length + 1).split("/") : [];
+      const where = r ? [r.id, rest[0] === "wt" ? rest[1] : rest[0]].filter(Boolean).join(" · ") : (v.cwd.split("/").filter((x) => !["apps", "web", "native"].includes(x)).pop() ?? v.cwd);
+      const url = `http://localhost:${v.port}`;
+      const armed = this.stopArm?.pid === v.pid && now - this.stopArm.at < 4000;
+      return h_flex().id(`srv-${v.port}`).h(28).px(8).gap(9).flex_none().items_center().rounded(7).cursor_pointer()
+        .hover((x) => x.bg(t.hover))
+        .tooltip(`${url} · ${v.kind ?? "server"} · pid ${v.pid}\n${v.cwd.replace(home(), "~")}${v.branch ? ` · ${v.branch}` : ""}${v.up ? "" : "\nnot answering"}`)
+        .on_click(() => exec("open", [url]).catch(() => {}))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          const items = [["Open in browser", "open-url", { url }], ["Copy URL", "act", { mod: "my-agents", do: "copy", text: url }],
+            ...(v.terminal ? [["Show terminal", "act", { mod: "my-agents", do: "showTerminal", terminal: v.terminal }]] : []),
+            ["Stop server", "act", { mod: "my-agents", do: "armStop", pid: v.pid }, { sep: true }]];
+          openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: spaceMenuHeight(items, false), props: { tab: "items", items, compact: true } });
+        })
+        .child(div().w(14).flex_none().flex().justify_center().child(div().size(7).rounded(4).bg(v.up ? t.ansi2 : t.dim)))
+        .child(div().flex_none().font_family("JetBrains Mono").text_size(12).text_color(t.foreground).child(`:${v.port}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(`${where}${v.kind ? ` · ${v.kind}` : ""}`))
+        // Stop asks once more, on the row itself: a red button in the age's place for 4 s.
+        .when(!armed, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(v.age ? duration(v.age * 1000) : "")))
+        .when(armed, (e) => e.child(div().id(`srv-stop-${v.port}`).flex_none().h(20).px(7).flex().items_center().rounded(5)
+          .bg(alpha(t.blocked, "26")).text_size(11).font_semibold().text_color(t.blocked).hover((x) => x.bg(alpha(t.blocked, "40")))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.stopArm = null; exec("kill", ["-TERM", String(v.pid)]).catch(() => {}); cx.timer.after(1500, (cx) => this.scanServers(cx)); cx.notify(); })
+          .child(`Stop :${v.port}?`)));
+    };
+    const serversBlock = !collapsed && servers.length ? v_flex().id("srv-block").flex_none().border_b(1).border_color(t.border).px(8).pb(4)
+      // The row: a server icon, then one small chip per port (a dot, green while it answers,
+      // and the port); a chip opens its localhost, the rest of the row opens the list.
+      .child(h_flex().id("srv-head").h(32).pl(8).pr(4).gap(8).items_center().rounded(7).cursor_pointer()
+        .hover((x) => x.bg(t.hover))
+        .tooltip(`${servers.length} dev server${servers.length === 1 ? "" : "s"} on localhost · click to ${srvOpen ? "hide" : "list"} them`)
+        .on_click((_e, cx) => { this.serversOpen = !srvOpen; try { localStorage.setItem("serversOpen", this.serversOpen ? "1" : ""); } catch {} cx.notify(); })
+        .child(svg("icons/sb18-server.svg").size(14).flex_none().text_color(t.muted))
+        .child(h_flex().flex_1().min_w(0).gap(4).overflow_hidden().children(servers.map((v) => h_flex().id(`srv-chip-${v.port}`).flex_none().h(20).px(6).gap(5).items_center()
+          .rounded(5).bg(t.hover).cursor_pointer()
+          .hover((x) => x.bg(t.raised))
+          .tooltip(`localhost:${v.port}${v.kind ? ` · ${v.kind}` : ""} · click to open`)
+          .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [`http://localhost:${v.port}`]).catch(() => {}); })
+          .child(div().size(6).rounded(3).bg(v.up ? t.ansi2 : t.dim))
+          .child(div().font_family("JetBrains Mono").text_size(11.5).text_color(t.foreground).child(String(v.port))))))
+        .child(div().flex_none().size(22).flex().items_center().justify_center().text_color(t.dim).child(svg(`icons/sb14-${srvOpen ? "chev-u" : "chev-d"}.svg`).size(14))))
+      .when(srvOpen, (e) => e.child(v_flex().id("srv-list").max_h(260).overflow_y_scrollbar().gap(2).children(servers.map(srvRow))))
+      : null;
 
     return v_flex()
       .id("ag-root")
@@ -1577,11 +1992,34 @@ export default class Agents extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .child(homeRow(collapsed))
-      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pt(4).pb(8).gap(collapsed ? 0 : 3).overflow_y_scrollbar().mode("always").track_scroll(this.listScroll)
+      // Servers, right under the dashboards' row (folded to one line, it opens downwards).
+      .when(Boolean(serversBlock), (el) => el.child(serversBlock))
+      .child(v_flex().id("ag-list").relative().flex_1().min_h(0).px(collapsed ? 0 : 8).when(!collapsed, (e) => e.pl(20)).pt(4).pb(8).overflow_y_scrollbar().mode("always").track_scroll(this.listScroll)
         // A drag let go outside a header ends there.
         .on_mouse_up("left", (_e, cx) => { if (this.pressed !== null || this.dragAgent) { this.pressed = null; this.over = null; this.dragAgent = null; this.dropSpace = null; cx.notify(); } })
         // Each child measured (zz centres by these heights).
-        .children(collapsed ? rows : rows.map((r, i) => div().id(`agl-${i}`).w_full().flex_none().on_size_change((size) => { (this.rowH ??= [])[i] = size.height; }).child(r))))
+        .children(collapsed ? rows : rows.map((r, i) => div().id(`agl-${i}`).w_full().flex_none().on_size_change((size) => { (this.rowH ??= [])[i] = size.height; }).child(r)))
+        // The flag: drawn last so no row paints over it; at the pointer's height on the line.
+        .when(!collapsed && Boolean(this.flagFor) && (this.spaceCounts?.[this.flagFor] ?? 0) > 0, (el) => {
+          const w = sp.find((x) => x.id === this.flagFor);
+          if (!w) return el;
+          const { hi } = slotColors(t, slots[w.id]);
+          const folded = this.folded.has(`sp-${w.id}`);
+          const h = this.rowH ?? [];
+          const y = 4 + h.slice(0, this.flagChild ?? 0).reduce((n, x) => n + (x ?? 0), 0) + Math.max(0, (this.flagLocalY ?? 0) - 4);
+          const seg = (id, raised) => h_flex().id(id).h(22).px(7).gap(5).items_center().rounded(5).text_size(11.5).text_color(t.foreground).cursor_pointer()
+            .when(raised, (x) => x.bg(t.raised)).hover((x) => x.bg(t.raised));
+          return el.child(h_flex().id("sp-flag").absolute().left(28).top(y).h(26).p(1).gap(1).items_center().rounded(7).border_1().border_color(t.border).bg(t.popover)
+            .on_hover((on, cx) => {
+              this.flagHot = on;
+              if (!on) cx.timer.after(100, (cx) => { if (this.flagHot || this.lineHot === w.id) return; this.flagFor = null; if (this.hoverLine === w.id) this.hoverLine = null; cx.notify(); });
+              cx.notify();
+            })
+            .child(seg("sp-flag-fold", true).on_click((_e, cx) => { this.toggleSpace(w.id); this.hoverLine = null; cx.notify(); })
+              .child(svg(`icons/sb14-${folded ? "chev-d" : "chev-u"}.svg`).size(14).text_color(t.muted))
+              .child(div().child(folded ? "Expand " : "Collapse "))
+              .child(div().ml(-4).font_semibold().text_color(hi).child(w.name.toUpperCase()))));
+        }))
       .when(collapsed, (el) =>
         el.child(
           h_flex()

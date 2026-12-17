@@ -3,7 +3,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, TextView, VirtualListScrollHandle, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, hc, home, props, theme, settings, shared, setShared, focused, panes, spaces, agents, run, nextCommand, openOverlay, closeOverlay, readTextFile, appHome, window } from "herdr";
+import { exec, hc, home, props, theme, settings, shared, setShared, focused, panes, spaces, agents, run, nextCommand, openOverlay, closeOverlay, readTextFile, appHome, window, playSound } from "herdr";
 
 // The Claude session in a terminal, from the file the session-bridge mod keeps on the Claude
 // Code side (~/.claude/state/session/<terminal>.json). Null when there is none (an older
@@ -253,8 +253,8 @@ function splitRows(rows) {
 // Review threads: where each sits (path, line, side), whether it's resolved or
 // outdated, and its comments.
 const THREADS_QUERY = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine diffSide
-comments(first:100){nodes{author{login} body createdAt url}}}}}}}`;
+reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine startLine originalStartLine diffSide
+comments(first:100){nodes{author{login} body createdAt url diffHunk}}}}}}}`;
 
 function parseThreads(stdout) {
   const nodes = JSON.parse(stdout)?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
@@ -263,6 +263,9 @@ function parseThreads(stdout) {
     path: n.path,
     line: n.line,
     originalLine: n.originalLine,
+    startLine: n.startLine ?? n.originalStartLine ?? null,
+    span: (n.originalLine ?? 0) - (n.originalStartLine ?? n.originalLine ?? 0) + 1,
+    hunk: n.comments.nodes[0].diffHunk ?? "",
     side: n.diffSide,
     resolved: n.isResolved,
     outdated: n.isOutdated,
@@ -743,7 +746,7 @@ export default class PrDiff extends View {
     };
     this.askInput = field("Ask Claude, or tell it what to look at…", () => this.ask());
     this.editInput = field("What should change in this comment?", () => this.sendEdit());
-    this.bodyInput = field("Tekst reviewa (obavezan za Request changes)", () => this.askPost());
+    this.bodyInput = field("Review text (needed for Request changes and a plain comment)", () => this.askPost());
     // A comment on lines of the diff (Files): picked by clicking line rows, shift-click for a range.
     this.lineInput = TextareaState.new({ placeholder: "Leave a comment on these lines…", rows: 3 });
     this.lineInput.set_auto_grow(3, 10);
@@ -856,7 +859,7 @@ export default class PrDiff extends View {
     const list = nums.length === 1 ? `${nums[0]}` : `${nums.slice(0, -1).join(", ")} i ${nums.at(-1)}`;
     const text = body.trim().replace(/"/g, "'");
     const comments = nums.length ? `komentiraj ${list}` : null;
-    if (mode === "comment") return comments;
+    if (mode === "comment") return comments ?? (text ? "post a review comment with your text" : null);
     if (mode === "approve") {
       const review = `approvaj PR (gh pr review --approve${text ? ` s točno ovim tekstom: "${text}"` : ", bez teksta"})`;
       return comments ? `${comments}, then ${review}` : `No inline comments: ${review}`;
@@ -883,7 +886,7 @@ export default class PrDiff extends View {
       height: 230,
       props: {
         title: `${what} PR #${this.number}?`,
-        detail: `${nums.length ? `Comments ${nums.join(", ")} go on the PR as they are written` : "No comments"}${mode === "comment" ? "" : `, then the review (${mode === "approve" ? "approve" : "request changes"}${body.trim() ? ", with your text" : ""})`}.\n\nPosts under your name. A post can only be taken back by deleting it on GitHub.`,
+        detail: `${nums.length ? `Comments ${nums.join(", ")} go on the PR as they are written` : "No inline comments"}${mode === "comment" ? (body.trim() ? ", then a review comment with your text" : "") : `, then the review (${mode === "approve" ? "approve" : "request changes"}${body.trim() ? ", with your text" : ""})`}.\n\nPosts under your name. A post can only be taken back by deleting it on GitHub.`,
         command: { name: "pr-diff.post" },
       },
     });
@@ -919,8 +922,10 @@ export default class PrDiff extends View {
           this.postedIds = { ...ids };
           this.savePosted();
         }
-        if (req.mode === "approve" || req.mode === "changes") {
-          const args = ["api", "--method", "POST", `${base}/pulls/${this.number}/reviews`, "-f", `event=${req.mode === "approve" ? "APPROVE" : "REQUEST_CHANGES"}`];
+        // A review with no inline comments needs no drafts, so this works without Claude.
+        if (req.mode === "approve" || req.mode === "changes" || (req.body ?? "").trim()) {
+          const event = { approve: "APPROVE", changes: "REQUEST_CHANGES", comment: "COMMENT" }[req.mode];
+          const args = ["api", "--method", "POST", `${base}/pulls/${this.number}/reviews`, "-f", `event=${event}`];
           if ((req.body ?? "").trim()) args.push("-f", `body=${req.body.trim()}`);
           if (sha) args.push("-f", `commit_id=${sha}`);
           const r = await exec("gh", args);
@@ -930,6 +935,7 @@ export default class PrDiff extends View {
         this.chosen.clear(); this.bodyInput.set_value("");
         // The sidebar's Review list: this PR has had its review.
         run("review-prs.refresh");
+        if (settings()?.sounds?.enabled !== false) playSound("done");
       } catch (e) {
         this.sendError = String(e?.message ?? e);
       }
@@ -1540,7 +1546,33 @@ export default class PrDiff extends View {
     exec("open", [url]).catch(() => {});
   }
 
-  richBody(text, key, t, maxW = 860, live = true) {
+  // A ```suggestion block as what it changes: the lines it replaces (from this PR's diff)
+  // marked -, the suggested ones marked +. A blank suggestion says so in words, since
+  // empty lines draw as an empty box.
+  suggestionText(text, th) {
+    if (!th || !/^\s*\x60{3,}suggestion\s*$/m.test(text)) return text;
+    const f = this.files?.find((x) => x.path === th.path);
+    const end = th.line ?? th.originalLine, start = th.startLine ?? end;
+    const left = th.side === "LEFT";
+    // The hunk GitHub kept with the comment ends on the lines it was left on, as they were
+    // then: right for an outdated thread too, where today's diff has moved on.
+    const fromHunk = th.hunk ? th.hunk.split("\n").filter((l) => !l.startsWith("@@") && l[0] !== (left ? "+" : "-"))
+      .slice(-Math.max(1, th.span || 1)).map((l) => l.slice(1).replace(/\t/g, "  ")) : null;
+    const old = fromHunk?.length ? fromHunk : f && end ? diffRows(f.lines).filter((r) => r.kind !== "@" && r.kind !== (left ? "+" : "-"))
+      .filter((r) => { const n = left ? r.a : r.b; return n >= start && n <= end; }).map((r) => r.text) : [];
+    return text.replace(/^([ \t]*)(\x60{3,})suggestion[ \t]*\n([\s\S]*?)^[ \t]*\2[ \t]*$/gm, (_all, _ind, _f, body) => {
+      const sug = body.replace(/\n$/, "").split("\n");
+      const blank = sug.every((l) => !l.trim());
+      const note = !body.length ? "*Suggested change: remove these lines.*"
+        : blank ? `*Suggested change: replace ${old.length > 1 ? "these lines" : "this line"} with ${sug.length > 1 ? `${sug.length} empty lines` : "an empty line"}.*`
+        : "*Suggested change:*";
+      const lines = [...old.map((l) => `- ${l}`), ...(blank ? [] : sug.map((l) => `+ ${l}`))];
+      return lines.length ? `${note}\n\n\x60\x60\x60diff\n${lines.join("\n")}\n\x60\x60\x60` : note;
+    });
+  }
+
+  richBody(text, key, t, maxW = 860, live = true, th = null) {
+    text = this.suggestionText(text, th);
     return v_flex().w_full().children(bodyParts(emojify(live ? this.linkFiles(text) : text)).map((p, i) =>
       p.table ? this.tablePart(p.table, `${key}-${i}`, t, maxW, live)
       : p.video ? this.videoPart(p.video, `${key}-${i}`, t, live, maxW)
@@ -1809,7 +1841,7 @@ export default class PrDiff extends View {
       .when(i > 0, (e) => e.child(h_flex().gap(8).text_size(11.5)
         .child(div().font_semibold().child(c.author))
         .child(div().text_color(t.dim).child(ago(c.at)))))
-      .child(this.richBody(c.body, `th-${th.id}-${i}`, t, 780, false));
+      .child(this.richBody(c.body, `th-${th.id}-${i}`, t, 780, false, th));
     return div().w_full().h(height).py(6).pl(110).pr(16)
       .child(v_flex().id(`th-box-${th.id}`).max_w(820).max_h(height - 12).p(10).gap(8).rounded(8).border_1().border_color(open && !th.resolved && !th.outdated ? t.accent : t.border)
         .bg(cardBg(t)).font_family("Geist").text_size(12.5).cursor_pointer().overflow_y_scrollbar()
@@ -2205,7 +2237,7 @@ export default class PrDiff extends View {
           .child(th.comments[0].body.split("\n")[0])))
         .when(!folded, (e) => e.children(th.comments.map((c, i) => v_flex().gap(4).when(i > 0, (x) => x.pt(8).border_t(1).border_color(t.border)
           .child(h_flex().gap(8).text_size(11.5).child(div().font_semibold().child(c.author)).child(div().text_color(t.dim).child(ago(c.at)))))
-          .child(this.richBody(c.body, `cm-${th.id}-${i}`, t, 900)))));
+          .child(this.richBody(c.body, `cm-${th.id}-${i}`, t, 900, true, th)))));
     };
     const open = threads.filter((th) => !th.resolved).length;
     return this.pager("comments", t, div().px(24).py(16)
@@ -2366,9 +2398,9 @@ export default class PrDiff extends View {
     const mode = this.reviewMode;
     const body = this.bodyInput.value();
     const ready = !this.posting && Boolean(this.postMessage(nums, mode, body));
-    const modes = [["comment", "Samo komentar", "c"], ["approve", "Approve", "a"], ["changes", "Request changes", "x"]];
+    const modes = [["comment", "Comment", "c"], ["approve", "Approve", "a"], ["changes", "Request changes", "x"]];
     const modeColor = { comment: t.accent, approve: t.ansi2, changes: t.ansi1 };
-    const postLabel = { comment: "Post comments…", approve: nums.length ? "Post and approve…" : "Approve…", changes: nums.length ? "Post and request changes…" : "Request changes…" }[mode];
+    const postLabel = { comment: nums.length ? "Post comments…" : "Comment…", approve: nums.length ? "Post and approve…" : "Approve…", changes: nums.length ? "Post and request changes…" : "Request changes…" }[mode];
     const bar = v_flex().flex_none().mb(12).px(14).py(12).gap(10).rounded(10).border_1().border_color(ready ? alpha(modeColor[mode], "73") : t.border).bg(cardBg(t)).text_size(12.5)
       .child(h_flex().gap(10).items_center()
         .child(h_flex().flex_none().h(28).p(2).gap(2).rounded(7).border_1().border_color(t.border)
@@ -2379,18 +2411,19 @@ export default class PrDiff extends View {
             .child(div().child(name))
             .child(div().text_size(10.5).text_color(t.dim).child(key)))))
         .child(div().flex_1().min_w(0).truncate().text_color(nums.length ? t.foreground : t.dim).child(nums.length
-          ? `Odabrano: ${nums.join(", ")} od ${list.length}`
-          : mode === "comment" ? "Tick the comments you want to post." : "No comments, just the review."))
-        .child(smallButton("dr-all", h_flex().gap(6).items_center()
+          ? `Ticked: ${nums.join(", ")} of ${list.length}`
+          : !list.length ? (mode === "comment" ? "Write the comment below." : "Your review, no Claude needed.")
+          : mode === "comment" ? "Tick the comments, or write a review comment below." : "No comments, just the review."))
+        .when(list.length > 0, (e) => e.child(smallButton("dr-all", h_flex().gap(6).items_center()
           .child(div().child(nums.length && nums.length === list.filter((x) => !this.posted(x)).length ? "Untick all" : "Tick all"))
-          .child(div().text_size(10.5).text_color(t.dim).child("T")), () => this.agentKey("T", null)))
+          .child(div().text_size(10.5).text_color(t.dim).child("T")), () => this.agentKey("T", null))))
         .child(div().id("dr-post").flex_none().px(12).h(28).flex().items_center().rounded(6).text_size(12.5)
           .when(ready, (e) => e.bg(modeColor[mode]).text_color(ink).font_semibold().cursor_pointer().hover((s) => s.opacity(0.9)).on_click(() => this.askPost()))
           .when(!ready, (e) => e.border_1().border_color(t.border).text_color(t.dim)
-            .tooltip(this.posting ? "Posting…" : mode === "changes" ? "Write the review text" : "Tick some comments first"))
+            .tooltip(this.posting ? "Posting…" : mode === "changes" ? "Write the review text" : "Tick some comments or write the text"))
           .child(h_flex().gap(8).items_center().child(div().child(postLabel))
             .child(div().px(4).rounded(3).text_size(10.5).when(ready, (x) => x.bg(alpha(ink, "26"))).when(!ready, (x) => x.text_color(t.dim)).child("enter")))))
-      .when(mode !== "comment", (e) => e.child(div().id("dr-body-field").w_full().h(32).px(10).flex().items_center().rounded(8).border_1().border_color(t.input)
+      .when(mode !== "comment" || !nums.length, (e) => e.child(div().id("dr-body-field").w_full().h(32).px(10).flex().items_center().rounded(8).border_1().border_color(t.input)
         .on_mouse_down("left", (_e, cx) => { this.bodyInput.focus(); this.typing = true; cx.notify(); })
         .child(Input.new(this.bodyInput).flex_1().text_size(12.5).text_color(t.foreground))))
       .when(Boolean(this.sendError), (e) => e.child(div().px(10).py(6).rounded(6).bg(alpha(t.blocked, "1f")).text_color(t.blocked).child(`Posting stopped: ${this.sendError}`)))
@@ -2418,13 +2451,14 @@ export default class PrDiff extends View {
     const mine = this.myReview();
     const allPosted = list.length > 0 && list.every((d) => this.posted(d));
     const doneBar = (() => {
-      if (!mine || !allPosted) return null;
+      // With no drafts, only a decision ends it: after a plain comment you can still approve.
+      if (!mine || !(allPosted || (!list.length && mine.state !== "COMMENTED"))) return null;
       const [label, color] = { APPROVED: ["You approved", t.ansi2], CHANGES_REQUESTED: ["You requested changes", t.ansi1], COMMENTED: ["You commented", t.accent ?? t.ansi4] }[mine.state] ?? ["Review sent", t.ansi2];
       return h_flex().flex_none().mb(12).px(14).h(48).gap(10).items_center().rounded(10).border_1().border_color(alpha(color, "59")).bg(alpha(color, "12"))
         .child(div().size(22).flex_none().rounded(11).bg(alpha(color, "2e")).flex().items_center().justify_center()
           .child(svg("mods/workspace-chrome/check.svg").size(13).text_color(color)))
         .child(div().text_size(13).font_semibold().text_color(color).child(`Review submitted · ${label}`))
-        .child(div().text_size(12).text_color(t.muted).child(`all ${list.length} comment${list.length > 1 ? "s" : ""} on GitHub`))
+        .when(list.length > 0, (e) => e.child(div().text_size(12).text_color(t.muted).child(`all ${list.length} comment${list.length > 1 ? "s" : ""} on GitHub`)))
         .child(div().flex_1())
         // The review is in: its agent has done its job. Two clicks end it (its pane closes).
         .when(Boolean(this.reviewAgent()), (e) => {
@@ -2439,7 +2473,7 @@ export default class PrDiff extends View {
         .child(smallButton("dr-gh", "Open on GitHub", () => exec("open", [this.url ?? `https://github.com/${this.repo}/pull/${this.number}`]).catch(() => {})));
     })();
     const main = v_flex().flex_1().min_w(0).h_full().min_h(0)
-      .when(list.length > 0, (e) => e.child(doneBar ?? bar))
+      .child(doneBar ?? bar)
       .child(div().flex_1().min_h(0).child(this.pager("agent", t, div().pr(6).pb(16).child(cards))));
     return h_flex().size_full().min_h(0).px(24).pt(16).pb(12).justify_center()
       .child(h_flex().w_full().max_w(1400).h_full().min_h(0).gap(16).items_start()

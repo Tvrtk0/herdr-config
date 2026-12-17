@@ -7,7 +7,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { exec, theme, run, spaces, shared, setShared, home, focused, panes, terminals, nextCommand, readTextFile, appHome, openOverlay, closeOverlay, props, window } from "herdr";
+import { exec, theme, run, spaces, shared, setShared, home, focused, panes, terminals, nextCommand, readTextFile, appHome, openOverlay, closeOverlay, props, window, playSound, settings } from "herdr";
 
 const LOCAL = readTextFile(`${appHome()}/local.json`)
   .then((t) => { try { return JSON.parse(t ?? "{}") ?? {}; } catch { return {}; } })
@@ -53,10 +53,12 @@ export default class Tasks extends View {
       // beside it, a pick), since Herdr gives the focus to nobody when a popup closes.
       globalThis.__tasksMenuAlive = Date.now();
       cx.timer.every(100, () => { globalThis.__tasksMenuAlive = Date.now(); });
+      // Read before any await: props() is only there while init runs.
+      const issueId = props().stateMenu.id;
       cx.spawn(async (cx) => {
         try {
           const cfg = (await LOCAL).youtrack;
-          const fields = await yt(cfg, "GET", `/api/issues/${props().stateMenu.id}/customFields?fields=name,$type,projectCustomField(bundle(values(name,archived)))`);
+          const fields = await yt(cfg, "GET", `/api/issues/${issueId}/customFields?fields=name,$type,projectCustomField(bundle(values(name,archived)))`);
           const f = (fields ?? []).find((x) => x.name === "State");
           this.menu = { values: (f?.projectCustomField?.bundle?.values ?? []).filter((v) => !v.archived).map((v) => v.name), type: f?.$type ?? "StateIssueCustomField" };
         } catch (e) { this.menu = { values: [], error: String(e?.message ?? e) }; }
@@ -98,6 +100,8 @@ export default class Tasks extends View {
       try {
         const q = encodeURIComponent(this.cfg.query ?? "for: me #Unresolved");
         const list = await yt(this.cfg, "GET", `/api/issues?query=${q}&fields=${FIELDS}&$top=200`);
+        const knew = new Set((this.issues ?? []).map((i) => i.id));
+        const hadBase = (this.issues ?? []).length > 0;
         this.issues = (list ?? []).map((i) => {
           const f = Object.fromEntries((i.customFields ?? []).map((c) => [c.name, c.value?.name ?? null]));
           return { id: i.idReadable, summary: i.summary ?? "", project: i.project?.shortName ?? "", updated: i.updated ?? 0, created: i.created ?? 0,
@@ -105,6 +109,8 @@ export default class Tasks extends View {
         });
         this.at = Date.now();
         localStorage.setItem("issues", JSON.stringify(this.issues));
+        // Something new on you: the arrived sound (not on a first load).
+        if (hadBase && this.issues.some((i) => !knew.has(i.id)) && settings()?.sounds?.enabled !== false) playSound("sounds/arrived.mp3");
         // For the sidebar's dashboard row: how many are in progress, how many in all.
         setShared("tasks.count", { inProgress: this.issues.filter((i) => /progress/i.test(i.state)).length, total: this.issues.length, at: Date.now() });
         localStorage.setItem("at", String(this.at));
@@ -216,17 +222,19 @@ export default class Tasks extends View {
     cx.timer.after(300, tick);
   }
 
-  setState(i, name, type, cx) {
+  // Shown at once, then sent; YouTrack's answer is what stays: on a refusal the old state
+  // comes back with the reason, and a fresh load after either way.
+  async setState(i, name, type, cx) {
     const was = i.state;
     i.state = name;
     cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        await yt(this.cfg, "POST", `/api/issues/${i.id}?fields=idReadable`, JSON.stringify({ customFields: [{ name: "State", $type: type ?? "StateIssueCustomField", value: { name } }] }));
-        this.flash(`${i.id}: ${was} → ${name}`);
-      } catch (e) { i.state = was; this.error = `${i.id}: ${String(e?.message ?? e)}`; }
-      cx.notify();
-    });
+    try {
+      if (!this.cfg?.url) throw new Error("No YouTrack set up");
+      await yt(this.cfg, "POST", `/api/issues/${i.id}?fields=idReadable`, JSON.stringify({ customFields: [{ name: "State", $type: type ?? "StateIssueCustomField", value: { name } }] }));
+      this.flash(`${i.id}: ${was} → ${name}`);
+    } catch (e) { i.state = was; this.error = `${i.id}: ${String(e?.message ?? e)}`; }
+    cx.notify();
+    this.refresh(cx);
   }
 
   // The popup: the states, the current one marked; a click or its number picks.
@@ -388,9 +396,12 @@ export default class Tasks extends View {
     const now = Date.now();
     this.focusedHere = this.handle.is_focused?.() ?? false;
     // A state picked in the popup.
+    // Taken once and cleared, and only fresh: a pick left in shared state must not come back
+    // on the next start as a state nobody sent.
     const req = shared("tasks.setState");
-    if (req?.at && req.at !== this.lastReq) {
+    if (req?.at && req.at !== this.lastReq && Date.now() - req.at < 15000) {
       this.lastReq = req.at;
+      setShared("tasks.setState", null);
       const i = this.issues.find((x) => x.id === req.id);
       if (i && i.state !== req.name) cx.spawn(async (cx) => this.setState(i, req.name, req.type, cx));
     }

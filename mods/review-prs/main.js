@@ -8,7 +8,13 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 const alpha = (c, a) => (c.length === 9 ? c.slice(0, 7) : c) + a;
-import { exec, theme, layout, run, spaces, agents, shared, setShared, home, panes, focused, nextCommand, readTextFile, appHome, window, openOverlay, closeOverlay, props } from "herdr";
+import { exec, theme, layout, run, spaces, agents, shared, setShared, home, panes, focused, nextCommand, readTextFile, appHome, window, openOverlay, closeOverlay, props, playSound, settings } from "herdr";
+// my-menu's metrics (a mod can't import another's file; keep these in step with my-menu's
+// MENU_* constants): item 31, separator 9 before a ".close" item, padding 5 and frame 1 a side.
+function menuHeight(list) {
+  const seps = list.filter((it, i) => i > 0 && String(it[1]).endsWith(".close")).length;
+  return 2 * (5 + 1) + list.length * 31 + seps * 9;
+}
 
 // One pane of a tab at a time: zoom the next pane (the agent after the PR, the PR
 // after the agent) and give it the keyboard. With no pane zoomed, the one not
@@ -65,6 +71,42 @@ function age(iso, now) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
+// ---- Sounds -------------------------------------------------------------------------------
+// Four: done (your own work finished: agents, checks, a review you posted), arrived (someone
+// else did something: approved, merged, commented, asked for a review, a task), needs-you (it
+// waits on you, whoever caused it), failed (it went wrong). Herdr plays done and needs-you for
+// agents itself.
+function sound(name) {
+  if (settings()?.sounds?.enabled === false) return;
+  playSound(name === "done" ? "done" : name === "needs-you" ? "blocked" : `sounds/${name}.mp3`);
+}
+
+// What changed between two fetches, as the one sound that says the most (one at a time: a
+// burst after a long sleep plays once). Nothing on the first fetch, which only sets the base.
+function soundFor(before, after) {
+  if (!before) return null;
+  const key = (p) => `${p.repo}#${p.number}`;
+  const was = new Map((before.own ?? []).map((p) => [key(p), p]));
+  const heard = [];
+  for (const p of after.own) {
+    const o = was.get(key(p));
+    if (!o) continue;
+    const theirs = (x) => (x.comments ?? 0) - (x.mineComments ?? 0);
+    if ((p.ci === "FAILURE" || p.ci === "ERROR") && p.ci !== o.ci) heard.push("failed");
+    if (p.changes > (o.changes ?? 0)) heard.push("needs-you");
+    if (p.approvals > (o.approvals ?? 0)) heard.push("arrived");
+    if (p.ci === "SUCCESS" && o.ci && o.ci !== "SUCCESS") heard.push("done");
+    if (theirs(p) > theirs(o)) heard.push("arrived");
+  }
+  // Gone from your open PRs with its branch among the closed ones: merged (or closed).
+  const closed = new Set(after.closedBranches ?? []);
+  for (const o of before.own ?? []) if (!after.own.some((p) => key(p) === key(o)) && closed.has(`${o.repo}:${o.headRefName}`)) heard.push("arrived");
+  const asked = new Set((before.feed ?? []).map(key));
+  if (after.feed.some((p) => !asked.has(key(p)))) heard.push("arrived");
+  for (const s of ["failed", "needs-you", "done", "arrived"]) if (heard.includes(s)) return s;
+  return null;
+}
+
 // ---- GitHub data ------------------------------------------------------------------------
 
 const QUERY = `query($q:String!){search(query:$q,type:ISSUE,first:60){nodes{... on PullRequest{
@@ -72,8 +114,8 @@ number title url isDraft createdAt updatedAt additions deletions changedFiles he
 author{__typename login} repository{nameWithOwner}
 latestReviews(first:30){nodes{author{login} state}}
 reviewThreads(first:100){nodes{isResolved comments(first:50){totalCount nodes{author{login}}}}}
-comments(first:100){nodes{author{__typename login}}}
-reviews(first:50){nodes{body author{__typename login}}}
+comments(first:100){nodes{createdAt author{__typename login}}}
+reviews(first:50){nodes{body submittedAt author{__typename login}}}
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}`;
 
 // What is fetched: review requests, your own PRs, and per repo marked onlyNeedingReview in
@@ -106,6 +148,21 @@ function shape(p) {
     changes: reviews.filter((r) => r.state === "CHANGES_REQUESTED").length,
     threads: threads.length,
     openThreads: threads.filter((t) => !t.isResolved).length,
+    // Of the open threads: those where someone else spoke last (waiting on you) and those you
+    // answered last (waiting on them, only not marked resolved yet).
+    todoThreads: threads.filter((t) => !t.isResolved && (t.comments?.nodes ?? []).at(-1)?.author?.login !== ME).length,
+    repliedThreads: threads.filter((t) => !t.isResolved && Boolean(ME) && (t.comments?.nodes ?? []).at(-1)?.author?.login === ME).length,
+    // Top-level comments (the conversation and review text) from people, with nothing from you
+    // in the conversation after them. GitHub has no resolved state for these.
+    topOpen: (() => {
+      const mineAt = (p.comments?.nodes ?? []).filter((c) => c.author?.login === ME).map((c) => Date.parse(c.createdAt));
+      const lastMine = mineAt.length ? Math.max(...mineAt) : 0;
+      const theirs = [
+        ...(p.comments?.nodes ?? []).filter((c) => human(c.author) && c.author?.login !== ME).map((c) => Date.parse(c.createdAt)),
+        ...(p.reviews?.nodes ?? []).filter((r) => (r.body ?? "").trim() && human(r.author) && r.author?.login !== ME).map((r) => Date.parse(r.submittedAt)),
+      ];
+      return theirs.filter((at) => at > lastMine).length;
+    })(),
     // Every comment a person left: on lines (replies too), in the conversation, as review text.
     comments: threads.reduce((n, t) => n + (t.comments?.totalCount ?? 0), 0)
       + (p.comments?.nodes ?? []).filter((c) => human(c.author)).length
@@ -145,6 +202,16 @@ const rankRepo = (r) => {
   return i === -1 ? FIRST.length : i;
 };
 
+// The PR view in front within its tab: a review agent split beside it may hold the zoom.
+function showPrPane(tabId) {
+  const ps = panes().filter((p) => p.tab === tabId);
+  const view = ps.find((p) => p.mod === "pr-diff");
+  if (!view) return;
+  const zoomed = ps.find((p) => p.zoomed);
+  if (zoomed && zoomed.pane !== view.pane) { run("pane.zoom", { pane: zoomed.pane }); run("pane.zoom", { pane: view.pane }); }
+  run("pane.focus", { pane: view.pane });
+}
+
 export default class ReviewPrs extends View {
   init(_props, cx) {
     // The +N menu copy only draws its list.
@@ -164,9 +231,11 @@ export default class ReviewPrs extends View {
           const m = shared("menu.act");
           if (m?.mod === "review-prs" && Date.now() - (m.at ?? 0) < 5000) {
             setShared("menu.act", null);
-            if (m.do === "open") this.diff(m.pr);
+            // Once more after the menu closes: focus goes back to the pane it came from, and
+            // in a zoomed tab the zoom follows focus, so a review agent would take it again.
+            if (m.do === "open") { this.diff(m.pr); cx.timer.after(200, () => this.diff(m.pr)); }
             if (m.do === "review") this.reviewRow?.(m.pr, cx);
-            if (m.do === "agent") this.showAgent?.(m.pr);
+            if (m.do === "agent") { this.showAgent?.(m.pr); cx.timer.after(200, () => this.showAgent?.(m.pr)); }
             if (m.do === "close") { const a = this.agentOfRow?.(m.pr); if (a) this.closeAgent(a, `${m.pr.repo}#${m.pr.number}`, cx); }
           }
         }
@@ -201,7 +270,7 @@ export default class ReviewPrs extends View {
       FIRST.splice(0, FIRST.length, ...repos.map((r) => r.repo));
       ONLY_NEEDING.splice(0, ONLY_NEEDING.length, ...repos.filter((r) => r.onlyNeedingReview).map((r) => r.repo));
       for (const repo of ONLY_NEEDING) {
-        if (!SECTIONS.some((x) => x.id === `only:${repo}`)) SECTIONS.push({ id: `only:${repo}`, q: `repo:${repo} is:pr is:open review-requested:@me review:required archived:false` });
+        if (!SECTIONS.some((x) => x.id === `only:${repo}`)) SECTIONS.push({ id: `only:${repo}`, q: `repo:${repo} is:pr is:open review-requested:@me -review:approved -review:changes_requested archived:false` });
       }
       if (!ME) {
         const r = await exec("gh", ["api", "user", "--jq", ".login"]).catch(() => null);
@@ -254,6 +323,11 @@ export default class ReviewPrs extends View {
         own.sort((a, b) => Date.parse(b.created) - Date.parse(a.created));
         if (this.runId !== run) return;
         const at = Date.now();
+        // The sound for what changed since the last fetch (none for the first one).
+        const prevFeed = shared("review.feed"), prevOwn = shared("review.own");
+        const before = prevFeed?.at && prevOwn?.at ? { feed: prevFeed.prs ?? [], own: prevOwn.prs ?? [] } : null;
+        const say = soundFor(before, { feed: requested, own, closedBranches: (data.mineClosed ?? []).map((p) => `${p.repo}:${p.headRefName}`) });
+        if (say) sound(say);
         this.publish({ common: { at, error: null, loading: false }, feed: { prs: requested }, own: { prs: own, closedBranches: (data.mineClosed ?? []).map((p) => `${p.repo}:${p.headRefName}`) } });
         // The picker's Review scope: the ready requests.
         setShared("review.prs", requested.filter((p) => !p.draft).map((p) => ({ number: p.number, title: p.title, url: p.url, updatedAt: p.updated, author: p.author, repository: p.repository })));
@@ -298,7 +372,9 @@ export default class ReviewPrs extends View {
     const name = `#${pr.number}`;
     const space = this.reviewSpace();
     if (!space) return;
-    let tab = space.tabs.find((tb) => tb.name === name);
+    // A tab of that name holding the PR view: one left with only its review agent (the view's
+    // pane closed) would show the terminal, so a new view opens instead.
+    let tab = space.tabs.find((tb) => tb.name === name && panes().some((q) => q.tab === tb.id && q.mod === "pr-diff"));
     if (!tab) {
       run("tab.new", {
         space: space.id,
@@ -306,10 +382,10 @@ export default class ReviewPrs extends View {
         mod: "pr-diff",
         props: { repo: pr.repository.nameWithOwner, number: pr.number, url: pr.url },
       });
-      tab = spaces().find((s) => s.id === space.id)?.tabs.find((tb) => tb.name === name);
+      tab = spaces().find((s) => s.id === space.id)?.tabs.findLast((tb) => tb.name === name);
     }
     run("space.select", { id: space.id });
-    if (tab) run("tab.select", { id: tab.id });
+    if (tab) { run("tab.select", { id: tab.id }); showPrPane(tab.id); }
   }
 
   // The review agent pr-diff started for this PR, if its tab still holds one.
@@ -559,7 +635,8 @@ export default class ReviewPrs extends View {
       if (!m) continue;
       const tab = spaces().flatMap((x) => x.tabs).find((tb) => tb.id === rec.tab);
       const known = this.titles[k];
-      posted.push({ repo: m[1], repository: { nameWithOwner: m[1] }, number: Number(m[2]), title: known?.title ?? tab?.name ?? `#${m[2]}`, url: `https://github.com/${m[1]}/pull/${m[2]}`, updated: new Date(rec.at).toISOString(), posted: true, author: known?.author ?? "" });
+      // The stack it was in stays with it, so it keeps its place among its stack's PRs.
+      posted.push({ repo: m[1], repository: { nameWithOwner: m[1] }, number: Number(m[2]), title: known?.title ?? tab?.name ?? `#${m[2]}`, url: `https://github.com/${m[1]}/pull/${m[2]}`, updated: new Date(rec.at).toISOString(), posted: true, author: known?.author ?? "", stack: known?.stack ?? null });
     }
     const all = [...requestedLive, ...posted];
     const agentOf = (pr) => (pr.posted ? agents().find((x) => x.tab === recs[`${pr.repo}#${pr.number}`]?.tab) : this.agentFor(pr)) ?? null;
@@ -693,7 +770,7 @@ export default class ReviewPrs extends View {
             ...(a ? [["Show the review agent", "act", { mod: "review-prs", do: "agent", pr }]] : pr.posted ? [] : [["Start review agent", "act", { mod: "review-prs", do: "review", pr }]]),
             ["Open on GitHub", "open-url", { url: pr.url }],
             ...(pr.posted && a ? [["Close the agent", "act", { mod: "review-prs", do: "close", pr }]] : [])];
-          openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: 12 + items.length * 30, props: { tab: "items", items } });
+          openOverlay({ mod: "my-menu", kind: "popup", width: 220, height: menuHeight(items), props: { tab: "items", items } });
         })
         // A stack's line through the slot's centre, meeting the next row's across the gap.
         .when(above, (e) => e.child(div().absolute().left(18).top(-3).h(11).w(2).bg(line)))
@@ -712,6 +789,8 @@ export default class ReviewPrs extends View {
               .child(div().flex_none().text_color(t.muted).child(`#${pr.number}`))
               .when(inStack, (x) => x.child(div().flex_none().text_color(t.dim).child(`${pr.stack.at + 1}/${pr.stack.of}`)))
               .when(Boolean(pr.author), (x) => x.child(div().min_w(0).truncate().text_color(t.dim).child(pr.authorIsBot ? "bot" : pr.author)))
+              // Approvals so far: a small green "✓ N" after the author.
+              .when((pr.approvals ?? 0) > 0, (x) => x.child(div().flex_none().text_color(t.ansi2).tooltip(`${pr.approvals} approval${pr.approvals === 1 ? "" : "s"} so far`).child(`✓ ${pr.approvals}`)))
               .when(Boolean(pr.posted), (x) => x.child(div().flex_none().text_color(t.ansi2 ?? t.done).child("· review posted"))))
             .when(Boolean(chip) && !chip.posted, (x) => x.child(chip.posted
               ? div()
